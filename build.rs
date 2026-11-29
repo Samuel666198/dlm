@@ -8,7 +8,9 @@
 //! `gui::app::tray::make_icon`），那只影响程序自己画出来的窗口；资源管理器里、开始菜单里、
 //! 任务栏固定项里看到的是 **exe 文件自带的图标**，没有资源段就永远是那个白底默认图标。
 
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 fn main() {

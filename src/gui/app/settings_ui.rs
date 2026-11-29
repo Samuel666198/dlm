@@ -321,6 +321,17 @@ impl App {
     ///
     /// 规则那一项例外：它的编辑器要整行宽（见 [`Self::rules_editor`]）。
     fn render_row(&mut self, ui: &mut egui::Ui, spec: &'static SettingSpec) {
+        if cfg!(target_os = "macos")
+            && matches!(
+                spec.key,
+                SettingKey::Autostart
+                    | SettingKey::WatchClipboard
+                    | SettingKey::ScanAfterDone
+                    | SettingKey::AutoCheckUpdate
+            )
+        {
+            return;
+        }
         egui::Frame::new()
             .fill(theme::surface())
             .stroke(egui::Stroke::new(theme::STROKE, theme::line_soft()))
@@ -650,7 +661,11 @@ impl App {
             SettingKey::OnComplete => {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.draft.on_complete)
-                        .hint_text("open / run:程序.exe")
+                        .hint_text(if cfg!(windows) {
+                            "open / run:程序.exe"
+                        } else {
+                            "open / run:程序路径"
+                        })
                         .desired_width(220.0),
                 );
             }
@@ -866,7 +881,15 @@ impl App {
         // 装完的回执：后台线程跑完把结果塞回来，这里取。
         self.drain_mcp_install(ui.ctx());
 
-        let rows = self.component_rows();
+        let mut rows = self.component_rows();
+        if cfg!(target_os = "macos") {
+            rows.retain(|row| {
+                matches!(
+                    row.id,
+                    components::ComponentId::Desktop | components::ComponentId::Extension
+                )
+            });
+        }
         let mut action: Option<ComponentAction> = None;
 
         ui.horizontal(|ui| {
@@ -882,11 +905,6 @@ impl App {
                 }
             });
         });
-        ui.label(
-            egui::RichText::new("四个组件各自升级；这一页只看它们的版本与状态")
-                .size(10.5)
-                .color(theme::ink_3()),
-        );
         ui.add_space(6.0);
 
         for row in &rows {
@@ -996,6 +1014,11 @@ impl App {
 
     /// 起后台线程装 dlm-mcp：下载是网络活，不能压在 UI 线程上。
     fn start_mcp_install(&mut self, ctx: &egui::Context) {
+        if cfg!(target_os = "macos") {
+            self.mcp_install_note =
+                Some("当前 macOS 安装包仅包含桌面端、命令行与浏览器宿主".to_string());
+            return;
+        }
         if self.mcp_install_rx.is_some() {
             return;
         }
@@ -1080,14 +1103,16 @@ impl App {
                 .strong()
                 .color(theme::ink()),
         );
-        ui.label(
-            egui::RichText::new(
-                "命令行一直可用；MCP 要另外装 dlm-mcp —— 它会自己去找 dlm-gui 写的端点文件，\
-                 不必把 token 抄进配置。",
-            )
-            .size(10.5)
-            .color(theme::ink_3()),
-        );
+        if cfg!(windows) {
+            ui.label(
+                egui::RichText::new(
+                    "命令行一直可用；MCP 要另外装 dlm-mcp —— 它会自己去找 dlm-gui 写的端点文件，\
+                     不必把 token 抄进配置。",
+                )
+                .size(10.5)
+                .color(theme::ink_3()),
+            );
+        }
         ui.add_space(10.0);
 
         let available = mcp_available(&std::env::current_exe().ok(), |p| p.exists());
@@ -1142,7 +1167,9 @@ impl App {
                         .color(theme::ink_3()),
                 );
             });
-            ui.checkbox(&mut b.shutdown_when_done, "队列跑空后关机");
+            if cfg!(windows) {
+                ui.checkbox(&mut b.shutdown_when_done, "队列跑空后关机");
+            }
         });
         ui.label(
             egui::RichText::new(if on {
@@ -1196,6 +1223,7 @@ fn current_exe_dir() -> Option<std::path::PathBuf> {
 /// 这张卡上该有哪些按钮。`right_to_left` 布局下**第一个画在最右**，所以主按钮排前面。
 fn component_actions(row: &components::ComponentRow) -> Vec<(&'static str, ComponentAction)> {
     match row.id {
+        components::ComponentId::Desktop if cfg!(target_os = "macos") => vec![],
         components::ComponentId::Desktop => vec![("更新…", ComponentAction::OpenUpdatePanel)],
         components::ComponentId::Mcp => match &row.state {
             components::ComponentState::Missing => vec![
@@ -1317,6 +1345,10 @@ fn agent_body(
 
     ui.add_space(8.0);
 
+    if cfg!(target_os = "macos") {
+        return;
+    }
+
     // ---------------- MCP ----------------
     let snippet = agent_mcp_snippet();
     agent_card(ui, |ui| {
@@ -1411,6 +1443,13 @@ fn agent_code_block(ui: &mut egui::Ui, text: &str) {
 
 /// CLI 那一行：照着改就能用。占位符用尖括号，免得被误抄成真路径。
 pub(crate) fn agent_cli_line() -> String {
+    if cfg!(target_os = "macos")
+        && let Some(dir) = current_exe_dir()
+    {
+        let path = dir.join("dlm");
+        let quoted = path.to_string_lossy().replace('\'', "'\"'\"'");
+        return format!("'{quoted}' --url '<下载链接>' --out-dir '<目录>'");
+    }
     "dlm --url <下载链接> --out-dir \"<目录>\"".to_string()
 }
 
@@ -1500,23 +1539,29 @@ pub(crate) fn spec_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     #[test]
     fn the_mcp_copy_button_needs_an_actual_binary_next_to_the_gui() {
-        let exe = Some(PathBuf::from("C:\\app\\dlm-gui.exe"));
+        let folder = if cfg!(windows) {
+            Path::new(r"C:\app")
+        } else {
+            Path::new("/app")
+        };
+        let exe = Some(folder.join("dlm-gui.exe"));
+        let mcp = folder.join("dlm-mcp.exe");
         assert!(
             !mcp_available(&exe, |_| false),
             "没装 dlm-mcp 时不能让人复制一段指向空气的配置"
         );
-        assert!(mcp_available(&exe, |p| p == Path::new("C:\\app\\dlm-mcp.exe")));
+        assert!(mcp_available(&exe, |p| p == mcp));
         assert!(!mcp_available(&None, |_| true), "拿不到自身路径就当没装");
     }
 
     #[test]
     fn the_agent_snippets_name_the_commands_they_want() {
         assert!(
-            agent_cli_line().contains("dlm --url"),
+            agent_cli_line().contains(" --url ") && agent_cli_line().contains("dlm"),
             "CLI 那行得是用户能直接粘的命令"
         );
         let mcp = agent_mcp_snippet();
@@ -1617,9 +1662,10 @@ mod tests {
                 state: ComponentState::Ok,
                 hint: String::new(),
             };
-            assert!(
+            assert_eq!(
                 !component_actions(&row).is_empty(),
-                "{} 卡上一个按钮都没有",
+                !(cfg!(target_os = "macos") && id == ComponentId::Desktop),
+                "{}",
                 id.title()
             );
         }

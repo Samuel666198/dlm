@@ -9754,6 +9754,7 @@ fn resuming_a_paused_task_actually_starts_it_again() -> anyhow::Result<()> {
 /// 用未来的 `start_at` 把任务钉在 Queued，不让它派发：否则假 dlm 秒退 ⇒ 任务 Done
 /// ⇒ 按设计密文被删掉，用例就会和一个正确的行为赛跑。
 #[test]
+#[cfg(windows)]
 fn gui_encrypts_a_browser_cookie_instead_of_writing_it_plain() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
 
@@ -10401,21 +10402,36 @@ fn gui_queue_adds_and_finishes_a_download() -> anyhow::Result<()> {
         revealed.ends_with("gui.bin"),
         "落点必须来自队列里的任务名：{revealed}"
     );
-    assert_eq!(
-        body["program"], "explorer.exe",
-        "/select 走资源管理器：{body}"
-    );
-    let args = body["args"].as_array().context("reveal args")?;
-    assert_eq!(args.len(), 1, "`/select,<路径>` 必须是一个参数：{body}");
-    let only = args[0].as_str().unwrap_or_default();
-    assert!(
-        only.starts_with("/select,") && only.ends_with("gui.bin"),
-        "`/select,` 与路径要在同一个 argv 里：{only}"
-    );
-    assert_eq!(
-        body["spawned"], false,
-        "DLM_NO_SHELL_OPEN 置上 ⇒ 不许真启动资源管理器（窗口会指向已删的临时目录）：{body}"
-    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(body["program"], "/usr/bin/open", "{body}");
+        let args = body["args"].as_array().context("reveal args")?;
+        assert_eq!(args.len(), 3, "{body}");
+        assert_eq!(args[0], "-R", "{body}");
+        assert_eq!(args[1], "--", "{body}");
+        assert!(
+            args[2].as_str().is_some_and(|p| p.ends_with("gui.bin")),
+            "{body}"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(
+            body["program"], "explorer.exe",
+            "/select 走资源管理器：{body}"
+        );
+        let args = body["args"].as_array().context("reveal args")?;
+        assert_eq!(args.len(), 1, "`/select,<路径>` 必须是一个参数：{body}");
+        let only = args[0].as_str().unwrap_or_default();
+        assert!(
+            only.starts_with("/select,") && only.ends_with("gui.bin"),
+            "`/select,` 与路径要在同一个 argv 里：{only}"
+        );
+        assert_eq!(
+            body["spawned"], false,
+            "DLM_NO_SHELL_OPEN 置上 ⇒ 不许真启动资源管理器（窗口会指向已删的临时目录）：{body}"
+        );
+    }
 
     // 计划任务：start_at 在未来 ⇒ 保持 queued；pause/resume/remove 走同一条 API。
     let sched_body = serde_json::json!({

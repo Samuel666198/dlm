@@ -27,6 +27,9 @@ sha2 = "0.11"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "accesskit"] }
 tray-icon = { version = "0.21", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 # 集成测试用的假 `dlm`：按调用次数发不同退出码，用来钉 P1 的自动重试。
 # 只进 `cargo test` 的构建，不随发布包分发（packaging 只拷三件套）。
 [[bin]]

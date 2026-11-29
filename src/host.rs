@@ -18,8 +18,8 @@ use std::os::windows::process::CommandExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::native;
 use crate::queue;
+use crate::{native, platform};
 
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -101,10 +101,7 @@ impl HostConfig {
     pub fn load() -> Self {
         let config_path = std::env::var_os("DLM_NATIVE_CONFIG")
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA")
-                    .map(|p| PathBuf::from(p).join("dlm/native-host/config.json"))
-            });
+            .or_else(|| platform::data_dir().map(|p| p.join("native-host/config.json")));
         let file = config_path
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|text| serde_json::from_str::<ConfigFile>(&text).ok())
@@ -114,28 +111,26 @@ impl HostConfig {
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-        let dlm_exe = file.dlm_exe.unwrap_or_else(|| host_dir.join("dlm.exe"));
+        let dlm_exe = file
+            .dlm_exe
+            .unwrap_or_else(|| host_dir.join(platform::executable("dlm")));
         let download_dir = file.download_dir.unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|p| PathBuf::from(p).join("Downloads"))
-                .unwrap_or_else(|| host_dir.join("downloads"))
+            platform::downloads_dir().unwrap_or_else(|| host_dir.join("downloads"))
         });
         let log_dir = file.log_dir.unwrap_or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|p| PathBuf::from(p).join("dlm/native-host/jobs"))
+            platform::data_dir()
+                .map(|p| p.join("native-host/jobs"))
                 .unwrap_or_else(|| host_dir.join("jobs"))
         });
         let gui_exe = file
             .gui_exe
-            .unwrap_or_else(|| dlm_exe.with_file_name("dlm-gui.exe"));
-        let data_dir = file.data_dir.unwrap_or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|p| PathBuf::from(p).join("dlm"))
-                .unwrap_or_else(|| host_dir.clone())
-        });
-        let gui_endpoint = file.gui_endpoint.or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("dlm/gui/endpoint.json"))
-        });
+            .unwrap_or_else(|| dlm_exe.with_file_name(platform::executable("dlm-gui")));
+        let data_dir = file
+            .data_dir
+            .unwrap_or_else(|| platform::data_dir().unwrap_or_else(|| host_dir.clone()));
+        let gui_endpoint = file
+            .gui_endpoint
+            .or_else(|| platform::data_dir().map(|p| p.join("gui/endpoint.json")));
         Self {
             dlm_exe,
             download_dir,
@@ -556,7 +551,12 @@ impl Host {
         // 2026-11-27 修的就是这里：以前 `cookie.is_none() && !hls` 才进队列，
         // 于是**带 Cookie 的下载（几乎全部真实下载）**只能走直连，桌面端永远看不见。
         // 现在 Cookie 跟着请求一起进队列，由 GUI 加密落盘（见 gui::secrets）。
-        let note = if !hls && !video {
+        let note = if cfg!(target_os = "macos") && !hls && cookie.is_some() {
+            DirectNote {
+                reason: "cookie-direct",
+                detail: None,
+            }
+        } else if !hls && !video {
             let mut outcome = self.try_queue(url, name, referer, cookie, false);
             // 队列不可达 ⇒ 先把桌面端拉起来，再试一次（用户 2026-11-27 的决定）。
             // 拉不起来（冷却中 / 没有 exe / 超时）就直接走下面的降级分支 ——
@@ -891,9 +891,26 @@ impl Host {
             }))
             .expect("json! serializable")
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = tab;
+            let ok = Command::new("/bin/kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            if !ok && let Ok(mut set) = self.canceled.lock() {
+                set.remove(job);
+            }
+            serde_json::to_vec(&json!({
+                "op": "cancel", "job": job, "tab": tab, "ok": ok,
+                "message": if ok { "已停止，断点保留" } else { "停止失败" },
+            }))
+            .expect("json! serializable")
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (pid, tab);
             serde_json::to_vec(&json!({
                 "op": "cancel",
                 "job": job,
@@ -955,7 +972,12 @@ impl Host {
         // 不等待、不接管：宿主自己很快会被浏览器收掉，GUI 必须活下来。
         // （Windows 上子进程不因父进程退出而结束；GUI 也是单实例的，
         //  万一已经有一份在跑，这份会自己打印 URL 后退出。）
-        match std::process::Command::new(&self.config.gui_exe).spawn() {
+        match Command::new(&self.config.gui_exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(child) => {
                 // 立刻放掉句柄：我们不等它，也不 kill 它。
                 drop(child);
@@ -1232,9 +1254,13 @@ mod tests {
 
     fn config(dir: &Path) -> HostConfig {
         HostConfig {
-            dlm_exe: std::env::var_os("COMSPEC")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("cmd.exe")),
+            dlm_exe: if cfg!(windows) {
+                std::env::var_os("COMSPEC")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("cmd.exe"))
+            } else {
+                PathBuf::from("/usr/bin/true")
+            },
             download_dir: dir.join("dl"),
             log_dir: dir.join("logs"),
             gui_endpoint: None,
@@ -1791,6 +1817,7 @@ mod tests {
     ///
     /// 只回一个 `{"ok":true}` 是不够的 —— 那样测不出 cookie 有没有被带上去，
     /// 而"带上去"正是这次修复的全部内容。
+    #[cfg(not(target_os = "macos"))]
     fn capture_stub(
         response: &'static str,
     ) -> (
@@ -1943,7 +1970,21 @@ mod tests {
     ///
     /// 以前的条件是 `cookie.is_none() && !hls` 才走队列，于是**几乎全部真实下载**
     /// （浏览器每次都带 cookie）都走了直连，桌面端窗口永远看不到它们。
+    #[cfg(target_os = "macos")]
     #[test]
+    fn a_cookie_download_stays_in_the_direct_host_on_macos() {
+        let dir = std::env::temp_dir().join(format!("dlm-host-mac-cookie-{}", std::process::id()));
+        let mut host = Host::new(config(&dir));
+        let reply = host.handle(
+            br#"{"op":"download","url":"https://example.test/a.bin","cookie":"session=test"}"#,
+        );
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["mode"], "direct", "{reply}");
+        assert_eq!(reply["reason"], "cookie-direct", "{reply}");
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
     fn a_cookie_download_goes_into_the_queue_with_its_cookie() {
         let dir = std::env::temp_dir().join(format!("dlm-cookie-queue-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

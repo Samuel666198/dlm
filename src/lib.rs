@@ -10,6 +10,7 @@ pub mod hls;
 pub mod host;
 pub mod json_out;
 pub mod native;
+pub mod platform;
 pub mod probe;
 pub mod proc;
 pub mod proxy;

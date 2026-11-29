@@ -15,6 +15,31 @@ cargo build --release --bins
 target/release/dlm.exe --url https://example.com/big.iso --out-dir D:/dl
 ```
 
+## macOS 试用版
+
+[下载 0.7.9（Apple 芯片 DMG）](https://github.com/Samuel666198/dlm/releases/download/v0.7.9/dlm-0.7.9-macos-arm64.dmg)
+
+macOS 版本使用 DMG 安装和更新。打开 DMG，把 `DLM.app` 拖到窗口里的「应用程序」，再从应用程序文件夹启动。更新前先退出 DLM，用新版 DMG 里的 `DLM.app` 替换旧版。队列和设置保存在 `~/Library/Application Support/dlm`，下载文件默认保存在 `~/Downloads`，覆盖应用时会保留这些数据。
+
+在 Mac 上构建需要 Rust stable 和 Xcode 命令行工具。脚本按本机架构生成 `dlm-<版本>-macos-<架构>.dmg`。后续 macOS 发版使用该 DMG。
+
+```sh
+packaging/build-macos.sh /绝对路径/输出目录
+```
+
+默认使用临时签名，供本机试用。对外发布时通过 `DLM_MACOS_SIGN_IDENTITY` 指定 Developer ID Application 签名身份，再将生成的 DMG 提交 Apple 公证并附加公证票据。
+
+命令行程序在 `DLM.app/Contents/MacOS/dlm`。需要视频下载时可另外安装 `yt-dlp` 和 `ffmpeg`。首版支持分段续传、任务队列、Finder 定位和菜单栏入口。登录自启、剪贴板自动监视、完成后关机或休眠、Defender 扫描、应用自动更新和 MCP 自动安装暂缺。
+
+浏览器扩展是可选组件。先将应用移到固定位置，再运行以下命令。其中 `chrome` 可替换为 `edge`。
+
+```sh
+app="/Applications/DLM.app"
+"$app/Contents/Resources/install-browser-host.sh" chrome "$app"
+```
+
+宿主注册脚本需要 Python 3。打开浏览器的扩展管理页，启用开发者模式，加载 `DLM.app/Contents/Resources/extension`。从其他目录迁入「应用程序」后，重新注册宿主并从新路径加载扩展。以后在原路径替换 DLM 时，注册路径仍然有效，按需在浏览器中重新加载扩展。带登录 Cookie 的请求由独立下载进程处理，可在扩展内看进度。公开直链可直接进入桌面队列。
+
 ## 它由四部分组成
 
 | 部分 | 可执行文件 | 做什么 |
@@ -133,7 +158,7 @@ HTTP 只绑 `127.0.0.1`，所有路径都要 `?t=<token>`。
 `anyhow`、`sha2`；原生外壳另加 `eframe 0.37`（glow + `default_fonts` + `clipboard`）与
 `tray-icon 0.21`。两者都必须 `default-features = false`，否则会拉进 GTK/macOS 依赖。
 
-`std::thread` 并发、每段一条阻塞连接、无 tokio。工具链由 `rust-toolchain.toml` 钉为 msvc。
+`std::thread` 并发、每段一条阻塞连接、无 tokio。工具链由 `rust-toolchain.toml` 指定为本机 stable。Windows 打包使用 MSVC 工具链。
 
 ## 打包（Windows x64）
 
@@ -231,3 +256,9 @@ node browser/test/check-extension-static.mjs  # 扩展版本/SW 文件名/两份
 
 宁可自己定义并注明"不兼容"，也不假装复刻别人的私有行为：
 取不到证的东西（某些位义、某些别名）一律显式声明，不猜。
+
+## 贡献者与致谢
+
+- **Samuel666198**：项目作者与维护者。
+- **Codex**：协助 macOS 移植、DMG 打包和验证。
+- **DeepSeek Harness**：AI 开发协作。

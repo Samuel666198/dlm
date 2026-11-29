@@ -119,6 +119,8 @@ impl App {
                     ui.label(
                         egui::RichText::new(if ready {
                             "将调用本机的 yt-dlp；标题与体积由它提供。".to_string()
+                        } else if cfg!(target_os = "macos") {
+                            "没找到 yt-dlp，可用 brew install yt-dlp ffmpeg 安装。".to_string()
                         } else {
                             "没找到 yt-dlp —— 装一个（winget install yt-dlp）或放到 dlm.exe 同目录。"
                                 .to_string()

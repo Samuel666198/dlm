@@ -235,6 +235,7 @@ pub use platform::{protect, unprotect};
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("dlm-secrets-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -242,6 +243,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn a_secret_round_trips_through_the_filesystem() {
         let dir = scratch("roundtrip");
         let cookie = "sessionid=abc123; csrftoken=zzz";
@@ -256,6 +258,7 @@ mod tests {
     ///
     /// 只断言「能解密回来」是不够的 —— 明文直接写盘的实现同样能通过那种用例。
     #[test]
+    #[cfg(windows)]
     fn the_file_on_disk_never_contains_the_plaintext() {
         let dir = scratch("plaintext");
         let cookie = "sessionid=SUPER-SECRET-VALUE-42";
@@ -274,6 +277,7 @@ mod tests {
     /// 换了用户 / 换了机器 / 文件被改过 ⇒ 必须明确「取不到」，
     /// 由调用方转成「凭证已过期，请重新发送」，而不是当成没有 cookie 继续下。
     #[test]
+    #[cfg(windows)]
     fn a_damaged_secret_is_none_not_a_panic() {
         let dir = scratch("damaged");
         put(&dir, "t-1", "sessionid=x").unwrap();

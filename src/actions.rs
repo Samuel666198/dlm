@@ -71,10 +71,7 @@ pub struct ActionPlan {
 
 pub fn plan(action: &CompletionAction, file: &Path) -> ActionPlan {
     match action {
-        CompletionAction::Open => ActionPlan {
-            program: PathBuf::from("explorer.exe"),
-            args: vec![file.to_path_buf()],
-        },
+        CompletionAction::Open => reveal_plan(RevealMode::Open, file),
         CompletionAction::Run(exe) => ActionPlan {
             program: exe.clone(),
             args: vec![file.to_path_buf()],
@@ -123,6 +120,9 @@ pub fn shell_suppressed() -> bool {
 
 /// 启动后**不等待**：`open`/`run` 是旁路动作，dlm 的退出码与下载结果不由子进程决定。
 pub fn execute(plan: &ActionPlan) -> anyhow::Result<()> {
+    if cfg!(target_os = "macos") && plan.program == Path::new("shutdown.exe") {
+        anyhow::bail!("macOS 版暂未提供完成后关机或休眠");
+    }
     Command::new(&plan.program)
         .args(&plan.args)
         .spawn()
@@ -167,6 +167,18 @@ impl FromStr for RevealMode {
 /// `/select,<路径>` 是**一个**参数：逗号后面直接跟路径，中间不许有空格把它拆开。
 /// 拆成 `["/select,", path]` 时资源管理器会把路径当成第二个“要打开的东西”，行为不对（实测见证据）。
 pub fn reveal_plan(mode: RevealMode, file: &Path) -> ActionPlan {
+    if cfg!(target_os = "macos") {
+        let mut args = Vec::new();
+        if mode == RevealMode::Select {
+            args.push(PathBuf::from("-R"));
+        }
+        args.push(PathBuf::from("--"));
+        args.push(file.to_path_buf());
+        return ActionPlan {
+            program: PathBuf::from("/usr/bin/open"),
+            args,
+        };
+    }
     let args = match mode {
         RevealMode::Open => vec![file.to_path_buf()],
         RevealMode::Select => vec![PathBuf::from(format!("/select,{}", file.display()))],
@@ -208,6 +220,7 @@ mod tests {
     /// `explorer.exe /select,<不存在>` 会落到某个默认位置，所以文件不在时要改成
     /// 打开父目录；父目录也没有就再往上一层。
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn revealing_a_missing_target_opens_its_folder_instead() {
         let dir = std::env::temp_dir().join(format!("dlm-reveal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -299,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn open_plan_is_explorer_with_the_landing_path() {
         let plan = plan(&CompletionAction::Open, Path::new("D:/dl/a.bin"));
         assert_eq!(plan.program, PathBuf::from("explorer.exe"));
@@ -343,6 +357,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn reveal_open_is_explorer_with_the_landing_path_only() {
         let plan = reveal_plan(RevealMode::Open, Path::new("D:/dl/a.bin"));
         assert_eq!(plan.program, PathBuf::from("explorer.exe"));
@@ -352,6 +367,7 @@ mod tests {
 
     /// `/select,<路径>` 必须是**一个** argv：拆开时资源管理器会把路径当成另一件要打开的东西。
     #[test]
+    #[cfg(not(target_os = "macos"))]
     fn reveal_select_keeps_the_switch_and_the_path_in_one_argument() {
         let plan = reveal_plan(RevealMode::Select, Path::new("D:/dl/a.bin"));
         assert_eq!(plan.program, PathBuf::from("explorer.exe"));

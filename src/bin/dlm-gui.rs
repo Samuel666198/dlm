@@ -90,21 +90,19 @@ fn report_fatal(message: &str, headless: bool, usage: bool) {
 }
 
 fn parse() -> Result<GuiConfig> {
+    let data = dlm::platform::default_data_dir();
     let mut config = GuiConfig {
-        queue: local_app_data().join("dlm").join("queue.json"),
-        out_dir: user_profile().join("Downloads"),
-        log_dir: local_app_data().join("dlm").join("gui").join("logs"),
-        dlm_exe: same_dir("dlm.exe"),
+        queue: data.join("queue.json"),
+        out_dir: dlm::platform::downloads_dir().unwrap_or_else(|| PathBuf::from("./Downloads")),
+        log_dir: data.join("gui/logs"),
+        dlm_exe: same_dir(),
         concurrency: 2,
         port: 0,
         token: None,
         quota_limit: None,
         quota_window_secs: None,
-        endpoint: local_app_data()
-            .join("dlm")
-            .join("gui")
-            .join("endpoint.json"),
-        update_url: Some(gui::DEFAULT_UPDATE_URL.to_string()),
+        endpoint: data.join("gui/endpoint.json"),
+        update_url: cfg!(windows).then(|| gui::DEFAULT_UPDATE_URL.to_string()),
         update_check_delay_secs: gui::UPDATE_CHECK_DELAY_SECS,
         category_dirs: false,
         open: false,
@@ -245,21 +243,10 @@ fn test_backoff_from_env() -> Option<&'static [u64]> {
     Some(Box::leak(secs.into_boxed_slice()))
 }
 
-fn local_app_data() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn user_profile() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn same_dir(name: &str) -> PathBuf {
+fn same_dir() -> PathBuf {
+    let name = dlm::platform::executable("dlm");
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .and_then(|p| p.parent().map(|d| d.join(&name)))
         .unwrap_or_else(|| PathBuf::from(name))
 }

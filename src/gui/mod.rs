@@ -784,25 +784,21 @@ pub(crate) fn install_update_view(
 /// 与「打开文件 / 打开文件夹」同一套门禁：`DLM_NO_SHELL_OPEN` 置上时不真的拉起来，
 /// 否则无人值守的测试会弹出窗口，把后续用例的键盘焦点抢走。
 pub fn open_dir(dir: &std::path::Path) {
-    if std::env::var_os("DLM_NO_SHELL_OPEN").is_some() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer").arg(dir).spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    if !crate::actions::shell_suppressed() {
+        let plan = crate::actions::reveal_plan(crate::actions::RevealMode::Open, dir);
+        let _ = crate::actions::execute(&plan);
     }
 }
 
 pub fn default_extension_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("dlm")
-        .join("extension")
+    #[cfg(target_os = "macos")]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(contents) = exe.parent().and_then(Path::parent)
+        && contents.join("Info.plist").is_file()
+    {
+        return contents.join("Resources/extension");
+    }
+    crate::platform::default_data_dir().join("extension")
 }
 
 /// 起 `dlm-updater.exe` 把这一版装上。**调用方随后必须退出自己**。

@@ -21,7 +21,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::Receiver;
+#[cfg(windows)]
+use std::sync::mpsc::{Sender, channel};
 
 /// 认得的下载扩展名。与 `queue::category_for` 的口径保持一致，另外加上常见分卷。
 const EXTENSIONS: &[&str] = &[

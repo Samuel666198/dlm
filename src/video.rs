@@ -73,6 +73,13 @@ pub fn find_ytdlp() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = Path::new(dir).join("yt-dlp");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
     None
 }
 
@@ -84,9 +91,13 @@ pub fn missing_hint() -> String {
     [
         "没找到 yt-dlp —— 视频下载要靠它（本站不内置，因为它更新很勤）。",
         "安装任选一种：",
-        "  winget install yt-dlp",
+        if cfg!(target_os = "macos") {
+            "  brew install yt-dlp ffmpeg"
+        } else {
+            "  winget install yt-dlp"
+        },
         "  pip install yt-dlp",
-        "或把它放到 dlm.exe 同目录，或用环境变量 DLM_YTDLP 指定路径。",
+        "或把它放到 dlm 同目录，或用环境变量 DLM_YTDLP 指定路径。",
     ]
     .join("\n")
 }
