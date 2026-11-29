@@ -256,9 +256,3 @@ node browser/test/check-extension-static.mjs  # 扩展版本/SW 文件名/两份
 
 宁可自己定义并注明"不兼容"，也不假装复刻别人的私有行为：
 取不到证的东西（某些位义、某些别名）一律显式声明，不猜。
-
-## 贡献者与致谢
-
-- **Samuel666198**：项目作者与维护者。
-- **Codex**：协助 macOS 移植、DMG 打包和验证。
-- **DeepSeek Harness**：AI 开发协作。
