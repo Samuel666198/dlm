@@ -55,6 +55,11 @@
 
 做不到"点一下就换掉扩展" —— 这是浏览器限制，不是实现问题。
 
+**扩展只能从 `%LOCALAPPDATA%\dlm\extension` 加载，不要从安装目录加载。**
+安装目录会被整包替换；一旦那个目录消失，Chromium 系浏览器（Chrome / Edge / Tabbit）
+会把"已解压扩展"**从列表里直接移除** —— 不是禁用、也不报错，看起来就是"插件不见了"。
+重新加载的入口按浏览器不同：`chrome://extensions`、`edge://extensions`、`tabbit://extensions`。
+
 ## 发布流程
 
 1. 在开发分支上改代码、跑门禁（`gates.ps1` 全绿）
