@@ -2545,3 +2545,60 @@ fn the_parallel_task_limit_is_a_setting_with_sane_bounds() {
         "设置改了 tuning 没跟着变，说明没接线"
     );
 }
+
+/// **视频任务的进度要能显示在列表里**（2026-11-28：视频任务看着像没在动）。
+///
+/// 普通任务的进度来自断点文件；视频任务没有断点文件，进度由 yt-dlp 写进
+/// 日志旁边那个小文件。这条用例钉住两件事：
+/// 1. 路径规则（`<日志>.progress.json`）—— 两边算出来必须是同一个；
+/// 2. 快照真的会读它，并且算成百分比。
+#[test]
+fn a_video_task_reads_its_progress_from_the_sidecar() {
+    use super::runner::video_progress_path;
+
+    let dir = std::env::temp_dir().join(format!("dlm-vprog-snap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("t1.log");
+    let sidecar = video_progress_path(&log);
+    assert_eq!(
+        sidecar.file_name().unwrap().to_string_lossy(),
+        "t1.log.progress.json",
+        "路径规则要一眼看得出来"
+    );
+
+    fs::write(&sidecar, r#"{"total_len":1000,"delivered":250}"#).unwrap();
+    let mut task = task_view_named("v.mp4", TaskStatus::Running);
+    task.log = log.to_string_lossy().to_string();
+    // 用队列真实的建任务通路造一条视频任务（Task 没有 Default，手拼容易漏字段）
+    let mut store = crate::queue::QueueStore::load(dir.join("queue.json")).expect("建队列");
+    let built = store
+        .add_with_dir(
+            "https://x.example/v",
+            "v.mp4",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dir,
+        )
+        .expect("建任务");
+    {
+        if let Some(t) = store.find_mut(&built.id) {
+            t.video = true;
+            t.log = std::path::PathBuf::from(&task.log);
+        }
+        let queued = store.tasks().iter().find(|t| t.id == built.id).unwrap();
+        let view = crate::gui::snapshot::TaskView::from_task(queued, &dir);
+        assert_eq!(view.total_len, Some(1000), "大小要来自小文件");
+        assert_eq!(view.delivered, Some(250));
+        assert!(
+            (view.progress - 25.0).abs() < 0.01,
+            "进度 {}%",
+            view.progress
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

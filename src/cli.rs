@@ -346,6 +346,12 @@ pub struct Cli {
         help = "把 URL 交给 yt-dlp 下视频（需要本机有 yt-dlp；带 DASH/HLS 的站点用它）"
     )]
     video: bool,
+    /// 视频任务把进度写到这个文件（`{"total_len":N,"delivered":M}`）。
+    ///
+    /// 只给 GUI 用：桌面端读它来画列表里的进度条与详情里的曲线。
+    /// 普通任务不需要 —— 它们有断点文件（`.dlm.json`）当进度源。
+    #[arg(long, value_name = "FILE", hide = true)]
+    video_progress: Option<PathBuf>,
     /// 明确允许下载"看起来是网页"的响应（`Content-Type: text/html`）。
     ///
     /// 默认不允许：视频页 / BV 号 / 分享链接拿到的就是 HTML，闷头下回来是一个网页。
@@ -419,6 +425,11 @@ impl Cli {
 
     pub fn video(&self) -> bool {
         self.video
+    }
+
+    /// 视频进度文件的路径（GUI 派发时带；命令行不带）。
+    pub fn video_progress(&self) -> Option<PathBuf> {
+        self.video_progress.clone()
     }
 
     pub fn quiet(&self) -> bool {

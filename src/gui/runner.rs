@@ -391,6 +391,16 @@ fn note_in_log(path: &std::path::Path, message: &str) {
     }
 }
 
+/// 视频任务的进度小文件路径：`<日志>.progress.json`。
+///
+/// 为什么挂在日志旁边：`TaskView` 已经带着日志路径，所以界面那一侧
+/// 不需要额外知道"进度文件在哪"—— 同一个目录、同一个名字前缀，删任务时一起删。
+pub(crate) fn video_progress_path(log: &std::path::Path) -> std::path::PathBuf {
+    let mut name = log.file_name().unwrap_or_default().to_os_string();
+    name.push(".progress.json");
+    log.with_file_name(name)
+}
+
 /// 派发子进程时要设的环境变量。**目前只有代理**。
 ///
 /// 单独成函数是为了能被用例钉住：这条线断过一次（`env_pairs` 定义了但没人调），
@@ -432,9 +442,12 @@ pub(crate) fn child_args(
     }
     // 凭证**绝不走 argv**：进程列表（tasklist / Process Explorer）对本机所有用户可见，
     // 写进命令行等于把 cookie 广播出去。所以只给开关，真值走 stdin。
-    // 视频任务：`--video` 让 dlm 走 yt-dlp 那条路（见 `src/video.rs`）。
+    // 视频任务：`--video` 让 dlm 走 yt-dlp 那条路（见 `src/video.rs`），
+    // 并让它把进度写到日志旁边那个小文件（界面靠它画进度条）。
     if task.video {
         args.push("--video".into());
+        args.push("--video-progress".into());
+        args.push(video_progress_path(&task.log).as_os_str().to_os_string());
     }
     if task.needs_secret {
         args.push("--cookie-stdin".into());
@@ -583,6 +596,12 @@ fn tick(
         children.remove(&id);
         state.reserved.remove(&id);
         state.last_delivered.remove(&id);
+        // 视频任务的进度小文件用完即删：它只是这段时间的观测值，
+        // 留着会让"删了任务又新建同名"读到上一次的陈旧进度。
+        if let Some(task) = store.tasks().iter().find(|t| t.id == id) {
+            let path = video_progress_path(&task.log);
+            let _ = std::fs::remove_file(&path);
+        }
         // 任务结束，把 host 预算还回去。
         state.gate.give_back(&id);
         let now = queue::now_secs();

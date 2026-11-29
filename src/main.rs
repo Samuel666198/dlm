@@ -81,6 +81,7 @@ fn dispatch() -> Result<u8> {
     let no_start = cli.no_start();
     // 视频那条路要在 `into_task()` 之前读：它会消费 Cli。
     let is_video = cli.video();
+    let video_progress = cli.video_progress();
     // R19：完成后动作也是"消费 Cli 之前"取走的一格；它不进 Task/Config，也不参与续传比对。
     let action = cli.action().cloned();
     let mut cfg = cli.into_config();
@@ -101,6 +102,7 @@ fn dispatch() -> Result<u8> {
                 &task.dir,
                 task.name.as_deref(),
                 task.cookies.as_deref(),
+                video_progress.as_deref(),
                 quiet,
                 wants_json,
             ) {

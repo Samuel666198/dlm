@@ -146,6 +146,21 @@ pub struct TaskView {
     pub category: &'static str,
 }
 
+/// 读视频任务的进度小文件：`{"total_len":N,"delivered":M}`。
+///
+/// 读不到就当没有 —— 这个文件是"锦上添花"，它坏了不该让整行显示成错误。
+fn read_video_progress(log: &std::path::Path) -> Option<(u64, u64)> {
+    let path = crate::gui::runner::video_progress_path(log);
+    let raw = std::fs::read(&path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let total = value.get("total_len")?.as_u64()?;
+    let delivered = value.get("delivered")?.as_u64()?;
+    if total == 0 {
+        return None;
+    }
+    Some((total, delivered.min(total)))
+}
+
 impl TaskView {
     pub(crate) fn from_task(task: &Task, out_dir: &Path) -> Self {
         // 0.6.0：落点目录可能被规则改过（`task.dir`），所以这里不能直接用参数里的默认目录 ——
@@ -155,7 +170,16 @@ impl TaskView {
         let segments = queue::segments(dir, &task.name)
             .map(|(_, rows)| rows)
             .unwrap_or_default();
-        let delivered = queue::delivered(dir, &task.name);
+        let mut delivered = queue::delivered(dir, &task.name);
+        // 视频任务没有断点文件：yt-dlp 自己管落点，进度由它写进日志旁边那个小文件
+        // （`runner::video_progress_path`）。没有这一格，视频任务在界面上永远是
+        // "没有大小、进度 0" —— 2026-11-28 用户说的"看着像没在动"就是它。
+        if total.is_none()
+            && let Some((t, got)) = read_video_progress(&task.log)
+        {
+            total = Some(t);
+            delivered = Some(got);
+        }
         if total.is_none() && task.status == TaskStatus::Done {
             total = delivered;
         }

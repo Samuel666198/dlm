@@ -126,6 +126,34 @@ pub fn looks_like_video_page(url: &str) -> bool {
     HOSTS.iter().any(|host| lower.contains(host))
 }
 
+/// 从 `[download] 12.3% of 1.00GiB` 里读出**总长**（字节）。
+///
+/// yt-dlp 把人读的单位（KiB/MiB/GiB）打在同一行上，这里换算回字节。
+/// 只认这四种后缀；认不出就 `None` —— 宁可没有总数，也不要编一个。
+pub fn parse_total_bytes(line: &str) -> Option<u64> {
+    let rest = line.trim_start().strip_prefix("[download]")?.trim_start();
+    // 形如 `12.3% of 1.00GiB at ...`：取 `%` 之后的 `of` 那一格。
+    let after_pct = rest.split_once('%')?.1.trim_start();
+    let after_of = after_pct.strip_prefix("of")?.trim_start();
+    let token = after_of.split_whitespace().next()?;
+    // 单位从大到小试：`GiB` 必须先于 `B`，否则 `1.00GiB` 会被当成 `1.00Gi` + `B`。
+    let (number, unit) = if let Some(n) = token.strip_suffix("GiB") {
+        (n, 1024u64.pow(3))
+    } else if let Some(n) = token.strip_suffix("MiB") {
+        (n, 1024u64.pow(2))
+    } else if let Some(n) = token.strip_suffix("KiB") {
+        (n, 1024)
+    } else {
+        let n = token.strip_suffix('B')?;
+        (n, 1)
+    };
+    let value: f64 = number.trim().parse().ok()?;
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some((value * unit as f64).round() as u64)
+}
+
 /// 把 `Cookie` 头（`a=1; b=2`）写成 yt-dlp 认的 Netscape cookies.txt 内容。
 ///
 /// 为什么要转：yt-dlp 没有「直接给一串 Cookie 头」的参数，它只吃 Netscape 格式的
@@ -291,6 +319,7 @@ pub fn run(
     dir: &Path,
     name: Option<&str>,
     cookie: Option<&str>,
+    progress: Option<&Path>,
     quiet: bool,
     wants_json: bool,
 ) -> Result<u8> {
@@ -402,6 +431,14 @@ pub fn run(
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(pct) = parse_progress(&line) {
                 last_pct = Some(pct);
+                // 写一份"给别人看的进度"：GUI 的列表与详情读它，
+                // 否则视频任务在界面上永远是"没有大小、进度 0"。
+                if let Some(path) = progress {
+                    let total = parse_total_bytes(&line);
+                    if let Some(total) = total {
+                        write_progress(path, total, (total as f64 * pct / 100.0) as u64);
+                    }
+                }
                 if wants_json {
                     continue;
                 }
@@ -475,6 +512,22 @@ fn spawn_capture(tool: &Path, args: &[String]) -> Result<std::process::Output> {
     crate::proc::no_window(&mut cmd);
     cmd.output()
         .with_context(|| format!("启动 yt-dlp 失败（{}）", tool.display()))
+}
+
+/// 原子写一份进度小文件：`{"total_len":N,"delivered":M}`。
+///
+/// 与断点文件同样的思路（tmp + rename），读的人不会看到半截 JSON。
+/// 用 `write!` 而不是 `println!`：这里在下载循环里，不该往 stdout 掺东西。
+fn write_progress(path: &Path, total: u64, delivered: u64) {
+    let body = format!(
+        "{{\"total_len\":{},\"delivered\":{}}}",
+        total,
+        delivered.min(total)
+    );
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 /// 错误只留最后几行：yt-dlp 的 stderr 动辄几十行，抄全文没人看。
@@ -613,6 +666,46 @@ mod tests {
             template.starts_with("D:/out"),
             "要落在指定目录里：{template}"
         );
+    }
+
+    /// **总长要从进度行里读出来**：否则视频任务的列表永远没有大小。
+    #[test]
+    fn the_total_size_is_read_from_the_progress_line() {
+        assert_eq!(
+            parse_total_bytes("[download]  42.3% of 1.00GiB at 2.00MiB/s ETA 00:01"),
+            Some(1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_total_bytes("[download]   0.1% of 770.01KiB"),
+            Some((770.01 * 1024.0) as u64)
+        );
+        assert_eq!(parse_total_bytes("[download] 100% of 512B"), Some(512));
+        // 认不出的不许编
+        assert_eq!(parse_total_bytes("[download] 12.3% of ??"), None);
+        assert_eq!(parse_total_bytes("[download] Destination: a.mp4"), None);
+        assert_eq!(parse_total_bytes(""), None);
+    }
+
+    /// **进度要写进小文件**：GUI 的列表与详情都读它。
+    #[test]
+    fn the_progress_sidecar_carries_total_and_delivered() {
+        let dir = std::env::temp_dir().join(format!("dlm-vprog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.progress.json");
+
+        write_progress(&path, 1000, 250);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\"total_len\":1000"), "{body}");
+        assert!(body.contains("\"delivered\":250"), "{body}");
+        // 不许超过总数（不然界面算出 >100%）
+        write_progress(&path, 1000, 9999);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\"delivered\":1000"), "{body}");
+        // 不留 tmp
+        assert!(!path.with_extension("tmp").exists(), "写完要收掉临时文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **Cookie 要能交给 yt-dlp**（B 站高清 / 抖音 / 小红书都靠它）。
