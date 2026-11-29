@@ -249,6 +249,9 @@ const state = {
   active: new Map(),
   done: new Set(),
   finished: [],
+  // 队列任务（进了桌面端那些）的进度：id → { status, progress, total_len, delivered }。
+  // 这些数字只有桌面端知道，靠宿主代问 `GET /api/tasks`。
+  queueProgress: new Map(),
   confirm: null,
   collapsed: true,
   hostReady: false,
@@ -447,6 +450,9 @@ const STYLE = `
   .done:last-child { border-bottom: 0; }
   .done .name { flex: 1; font-weight: 400; }
   .done .meta { font-size: 10px; }
+  /* 队列任务的整体进度条：与桌面端列表同样的"一条实心条"语义 */
+  .done .qbar { flex: 0 0 64px; height: 4px; border-radius: 99px; background: var(--line); overflow: hidden; }
+  .done .qfill { display: block; height: 100%; border-radius: 99px; background: var(--accent); }
   /* E16：继续按钮。比 .ghost 小一号 —— 它挂在列表行里，不能把行撑高。 */
   .done button.ghost {
     min-height: 22px; padding: 0 8px; font-size: 10px; flex: 0 0 auto;
@@ -840,6 +846,37 @@ function renderActive() {
   shadow.getElementById("dlm-active-empty").hidden = index > 0;
 }
 
+/// 问一次队列进度。**只在面板打开且确实有队列任务时问** ——
+/// 面板关着还每 2 秒发一次请求是纯浪费。
+function refreshQueueProgress() {
+  const queued = state.finished.filter((it) => it.queue).map((it) => it.queue);
+  if (state.collapsed || queued.length === 0) return;
+  sendMessage({ op: "task-progress" }, (reply) => {
+    if (!reply || !reply.ok || !Array.isArray(reply.tasks)) return;
+    let changed = false;
+    for (const task of reply.tasks) {
+      if (!task || task.id == null) continue;
+      const before = state.queueProgress.get(task.id);
+      const after = {
+        status: task.status || "",
+        progress: typeof task.progress === "number" ? task.progress : null,
+        total_len: typeof task.total_len === "number" ? task.total_len : null,
+        delivered: typeof task.delivered === "number" ? task.delivered : null,
+      };
+      if (
+        !before ||
+        before.status !== after.status ||
+        before.progress !== after.progress ||
+        before.delivered !== after.delivered
+      ) {
+        state.queueProgress.set(task.id, after);
+        changed = true;
+      }
+    }
+    if (changed) render();
+  });
+}
+
 function renderFinished() {
   const box = shadow.getElementById("dlm-finished");
   box.replaceChildren();
@@ -848,13 +885,34 @@ function renderFinished() {
     row.appendChild(el("span", item.ok ? "check" : "cross", item.ok ? "✓" : "✕"));
     row.appendChild(el("span", "name", item.name || "下载任务"));
     let text;
-    if (item.queue) text = "已加入队列 " + item.queue;
+    if (item.queue) {
+      const live = state.queueProgress.get(item.queue);
+      if (live && live.progress != null) {
+        const size = live.total_len
+          ? " · " + fmtBytes(live.delivered || 0) + " / " + fmtBytes(live.total_len)
+          : "";
+        text = "已加入队列 " + Math.round(live.progress) + "%" + size;
+      } else {
+        text = "已加入队列 " + item.queue;
+      }
+    }
     else if (item.canceled) text = "已停止（断点保留）";
     else if (item.ok) text = "完成";
     else if (item.message) text = item.message;
     else text = "失败（退出码 " + (item.code ?? "?") + "）";
     row.appendChild(el("span", "meta", text));
 
+    // 队列任务：在行里画一条**整体进度条**（用户要的"插件也能看到进度"）。
+    if (item.queue) {
+      const live = state.queueProgress.get(item.queue);
+      if (live && live.progress != null) {
+        const bar = el("span", "qbar");
+        const fill = el("span", "qfill");
+        fill.style.width = Math.max(0, Math.min(100, live.progress)) + "%";
+        bar.appendChild(fill);
+        row.appendChild(bar);
+      }
+    }
     // 队列任务已经在跑，「继续」对它没有意义 —— 有意义的是把桌面端叫出来看进度。
     if (item.queue) {
       const open = el("button", "ghost", "打开");
@@ -1148,6 +1206,8 @@ function render() {
   renderFinished();
   renderLinks();
   renderTabs();
+  // 队列任务的进度只有桌面端知道；面板打开且有队列任务时才问（见函数注释）。
+  refreshQueueProgress();
 
   shadow.getElementById("dlm-host-note").hidden = state.hostReady;
   updateIdle();

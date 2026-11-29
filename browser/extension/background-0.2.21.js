@@ -132,6 +132,14 @@ function connect() {
       sendToJobTab(msg.tab, { ...msg, op: "job-cancel" });
       return;
     }
+    if (msg && msg.op === "task-progress" && msg.req != null) {
+      const reply = pendingProgress.get(msg.req);
+      if (reply) {
+        pendingProgress.delete(msg.req);
+        reply({ ok: true, tasks: Array.isArray(msg.tasks) ? msg.tasks : [] });
+      }
+      return;
+    }
     if (msg && msg.op === "done") {
       store({ lastResult: msg });
       chrome.action.setBadgeText({ text: msg.ok ? "✓" : "!" });
@@ -341,6 +349,12 @@ const FILE_LINK_RE =
 // 也不给 srcUrl，只能靠 content.js 在 contextmenu 时上报（见那边的注释）。
 const contextTargets = new Map();
 
+// 代扩展问队列进度：`req` → 等着回执的那次 `sendResponse`。
+// 宿主那边是**长连接 + 异步回**，所以必须自己配一次请求与回执，
+// 不能像其它 op 那样"发完立刻 sendResponse"。
+const pendingProgress = new Map();
+let progressSeq = 0;
+
 chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "dlm-download",
@@ -366,6 +380,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.op === "page-download") {
     const tab = sender.tab && sender.tab.id != null ? sender.tab.id : msg.tabId;
     sendResponse({ ok: submitPage(msg.url, msg.referer, !!msg.hls, tab) });
+    return true;
+  }
+  if (msg && msg.op === "task-progress") {
+    if (!port) connect();
+    if (!port) {
+      sendResponse({ ok: false, message: "native host unavailable" });
+      return true;
+    }
+    const req = ++progressSeq;
+    const timer = setTimeout(() => {
+      if (pendingProgress.has(req)) {
+        pendingProgress.delete(req);
+        sendResponse({ ok: false, message: "队列进度查询超时" });
+      }
+    }, 3000);
+    pendingProgress.set(req, (payload) => {
+      clearTimeout(timer);
+      sendResponse(payload);
+    });
+    try {
+      port.postMessage({ op: "task-progress", req });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingProgress.delete(req);
+      sendResponse({ ok: false, message: String(err) });
+    }
     return true;
   }
   if (msg && msg.op === "open-gui") {

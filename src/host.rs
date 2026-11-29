@@ -225,6 +225,9 @@ impl Host {
             // 扩展那边对"已加入队列"的任务给的是「打开」而不是「继续」：
             // 任务已经在跑了，能做的有意义的事只有把桌面端窗口叫出来看进度。
             // 复用自动拉起那一套（冷却 + 等待队列就绪），不另写一遍。
+            // 扩展想知道"队列里的那个任务下到哪了"。队列模式的进度只有 GUI 知道，
+            // 所以由宿主代问一次 `GET /api/tasks`，再把结果原样带回去。
+            Some("task-progress") => self.task_progress(&value),
             Some("open-gui") => {
                 let ok = self.ensure_gui();
                 serde_json::to_vec(&json!({
@@ -369,6 +372,94 @@ impl Host {
             }
         }
         reply
+    }
+
+    /// 把 `/api/tasks` 的返回压成扩展要的那几格。
+    ///
+    /// **`/api/tasks` 回的是裸数组**（不是 `{"tasks":[…]}`）—— 第一版照后者读，
+    /// 结果永远拿到空列表，插件那边表现为"进度一直不显示"。这里两种形状都认，
+    /// 免得哪天接口包了一层就静默失效。
+    /// 测试口：`compact_tasks` 是私有的，用例要能直接喂它。
+    #[cfg(test)]
+    pub(crate) fn compact_tasks_for_test(text: &str) -> Vec<Value> {
+        Self::compact_tasks(text)
+    }
+
+    fn compact_tasks(text: &str) -> Vec<Value> {
+        let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+            return Vec::new();
+        };
+        let rows = parsed
+            .as_array()
+            .or_else(|| parsed.get("tasks").and_then(Value::as_array));
+        let Some(rows) = rows else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for t in rows {
+            let status = t.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(status, "running" | "paused" | "queued" | "done" | "failed") {
+                continue;
+            }
+            out.push(json!({
+                "id": t.get("id").cloned().unwrap_or(Value::Null),
+                "status": status,
+                "progress": t.get("progress").cloned().unwrap_or(Value::Null),
+                "total_len": t.get("total_len").cloned().unwrap_or(Value::Null),
+                "delivered": t.get("delivered").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        out
+    }
+
+    /// 代扩展查一次队列进度：`GET /api/tasks`。
+    ///
+    /// 回执刻意保持**最精简**：扩展只要"这条任务下到哪了"，
+    /// 整份 `/api/tasks`（含 URL、分段、目录…）传过去既慢又没必要。
+    ///
+    /// 任何一步拿不到就回**空数组**而不是错误 —— 面板轮询时"暂时没数据"
+    /// 比"每次都弹一条错误"友好得多。
+    fn task_progress(&self, value: &Value) -> Vec<u8> {
+        let req = value.get("req").and_then(Value::as_i64);
+        let reply = |tasks: Value| -> Vec<u8> {
+            serde_json::to_vec(&json!({
+                "op": "task-progress",
+                "req": req,
+                "ok": true,
+                "tasks": tasks,
+            }))
+            .expect("json! serializable")
+        };
+        let Some(path) = &self.config.gui_endpoint else {
+            return reply(json!([]));
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return reply(json!([]));
+        };
+        let Ok(endpoint) = serde_json::from_str::<GuiEndpoint>(&text) else {
+            return reply(json!([]));
+        };
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build()
+        else {
+            return reply(json!([]));
+        };
+        let Ok(response) = client
+            .get(format!(
+                "http://127.0.0.1:{}/api/tasks?t={}",
+                endpoint.port, endpoint.token
+            ))
+            .send()
+        else {
+            return reply(json!([]));
+        };
+        let Ok(text) = response.text() else {
+            return reply(json!([]));
+        };
+        reply(Value::Array(Self::compact_tasks(&text)))
     }
 
     /// `POST /api/resume`。队列不可达时明确失败，**不**悄悄退化成重投 ——
@@ -1404,6 +1495,32 @@ mod tests {
     ///
     /// 悄悄重投会多下一个文件，而用户以为自己只是点了"继续"。
     /// 判据：没有端点文件 ⇒ 回执是 `op:error`，且**没有** `mode:queue` 的成功形状。
+    /// **`/api/tasks` 回的是裸数组** —— 照 `{"tasks":[…]}` 读会永远拿到空列表。
+    ///
+    /// 这条用的就是真 GUI 上抓下来的形状（2026-11-29 实测 `/api/tasks` 的返回）。
+    #[test]
+    fn the_tasks_payload_is_a_bare_array_not_an_object() {
+        let live = r#"[{"id":"h1","url":"https://example.com/big.bin","name":"big.bin",
+            "status":"running","progress":25.0,"total_len":1000,"delivered":250,
+            "segments":[],"created_at":1,"updated_at":2}]"#;
+        let compact = Host::compact_tasks_for_test(live);
+        assert_eq!(compact.len(), 1, "裸数组也要认：{compact:?}");
+        assert_eq!(compact[0]["id"], "h1");
+        assert_eq!(compact[0]["progress"], 25.0);
+        assert_eq!(compact[0]["total_len"], 1000);
+
+        // 将来接口若包了一层也要认
+        let wrapped = format!(r#"{{"tasks":{live}}}"#);
+        assert_eq!(Host::compact_tasks_for_test(&wrapped).len(), 1);
+
+        // 不认识的状态要滤掉（扩展只关心这五种）
+        let odd = r#"[{"id":"x","status":"archived"}]"#;
+        assert!(Host::compact_tasks_for_test(odd).is_empty());
+
+        // 坏 JSON 给空表，不炸
+        assert!(Host::compact_tasks_for_test("不是 json").is_empty());
+    }
+
     #[test]
     fn e16_resume_without_a_reachable_queue_fails_instead_of_redelivering() {
         let dir = std::env::temp_dir().join(format!("dlm-e16-noqueue-{}", std::process::id()));

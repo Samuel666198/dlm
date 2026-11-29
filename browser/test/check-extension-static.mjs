@@ -221,6 +221,28 @@ if (/if \(item\.queue\) return true;/.test(contentSrc)) {
   failures.push("canResume 仍把「有队列 id」当成「可以继续」——队列任务会同时出现继续和打开");
 }
 
+// 12) 队列任务的进度：内容脚本问、SW 转发、宿主答，三段缺一不可。
+//
+// 用户 2026-11-28：「网页插件也可显示进度，使用整体进度条」。
+// 这三段里任何一段丢了，表现都是"插件里永远看不到百分比"，
+// 而各自的单测都还是绿的 —— 所以要在这里一起卡。
+if (!/op: "task-progress"/.test(contentSrc)) {
+  failures.push("content.js 没有请求 task-progress（插件不会显示队列进度）");
+}
+if (!/msg\.op === "task-progress"/.test(bgSrc)) {
+  failures.push(`${sw} 没有转发 task-progress`);
+}
+if (!/pendingProgress/.test(bgSrc)) {
+  failures.push(`${sw} 没有把任务进度的异步回执路由回去（req 配对）`);
+}
+if (!/\.qfill/.test(contentSrc)) {
+  failures.push("content.js 没有整体进度条的填充元素（.qfill）");
+}
+// `hostRs` 上面已经读过了（DIRECT_* 那条），这里复用，不重复声明。
+if (!/Some\("task-progress"\)/.test(hostRs)) {
+  failures.push("src/host.rs 没有处理 task-progress（插件拿不到队列进度）");
+}
+
 if (failures.length) {
   console.error("extension static check FAILED");
   for (const f of failures) console.error(`- ${f}`);
