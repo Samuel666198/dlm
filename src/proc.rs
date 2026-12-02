@@ -67,13 +67,13 @@ fn terminate_video_tree(pid: u32) -> bool {
     #[cfg(windows)]
     {
         let mut command = Command::new("taskkill");
-        return no_window(&mut command)
+        no_window(&mut command)
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|status| status.success());
+            .is_ok_and(|status| status.success())
     }
     #[cfg(unix)]
     {
