@@ -496,15 +496,22 @@ impl Report {
 /// `Debug` 只为 9A 的用例服务（断言消息里要摆出"循环是从哪一条出口停的"），不参与任何判据。
 #[derive(Debug)]
 enum Stop {
+    Paused,
+    ResumeChanged,
     /// 调度器说没活可派了、也没有任何一枪在途或退避中。
     Done,
     /// `--max-bytes` 到量：本次运行不再派新枪，断点保留，下次运行继续。
     BudgetReached,
     /// `--max-retries` 封顶 ⇒ 整任务失败（**E13④**：`next_retry_delay` 给 `None` 就是这一支）。
-    RetriesExhausted { worker: usize, attempted: u32 },
+    RetriesExhausted {
+        worker: usize,
+        attempted: u32,
+    },
     /// 有 worker 线程已经不在了（崩了，或者全部崩了导致通道断开）⇒ 它手上那一枪永远不会交回
     /// 结论，继续等只会挂死。`None` = 整条回报通道都断了。
-    WorkerGone { worker: Option<usize> },
+    WorkerGone {
+        worker: Option<usize>,
+    },
     /// worker 交回的不是网络结论而是**落盘失败**（磁盘满一类的真故障，重试也换不来一块盘）。
     StoreFailed(String),
     /// 断点文件写不进去。与上一条同一地位（"跑到这里是因为盘用不了"），只是坏的是 `.dlm.json`。
@@ -578,6 +585,7 @@ struct Launch {
     fresh_reason: Option<String>,
     /// R17：这一轮每一条窗口请求要带的 `If-Range`；`None` = 不发。
     if_range: Option<String>,
+    resume_identity: Option<Arc<fetch::ResumeIdentity>>,
     /// R18：探针与所有 worker 共用的漏桶。
     limiter: Arc<RateLimiter>,
     started: Instant,
@@ -597,11 +605,20 @@ struct Launch {
 /// 可分段那一条每拍至多一发、收尾再发一发终值；带 `--data-file` 的那一条（`run_whole_once`）
 /// **一发都没有**，那条路的权威只有这里交回的 [`Report`]。
 pub fn run(task: &Task, cfg: Config) -> Result<Report> {
+    run_with_pause(task, cfg, None)?.context("下载意外暂停")
+}
+
+/// Runs a CLI download with an optional GUI pause request. None means the worker
+/// stopped at a checkpoint and the caller should exit with the pause status.
+pub fn run_with_pause(task: &Task, cfg: Config, pause: Option<&Path>) -> Result<Option<Report>> {
     task.validate()?;
+    if pause.is_some_and(Path::is_file) {
+        return Ok(None);
+    }
     let started = Instant::now();
     // B3a：HLS 是顺序拼接，不进分段引擎（CLI 已把 --data-file/--max-bytes 与 --hls 设为互斥）。
     if task.hls() {
-        return crate::hls::run(task, &cfg, started);
+        return crate::hls::run(task, &cfg, started).map(Some);
     }
     ensure!(
         cfg.workers >= 1,
@@ -616,7 +633,7 @@ pub fn run(task: &Task, cfg: Config) -> Result<Report> {
     // 不读写断点：POST 不可续（E12⑧），给它存一份段表等于凭空造一条
     //           "下一轮会判 `Resume` 却永远执行不了"的假路径。
     if task.data_file.is_some() {
-        return run_whole_once(&task, &cfg, &client, started);
+        return run_whole_once(&task, &cfg, &client, started).map(Some);
     }
 
     // R18：一只漏桶被探针与所有 worker 共用；`0` = 不限（consume 立即返回）。
@@ -639,7 +656,11 @@ pub fn run(task: &Task, cfg: Config) -> Result<Report> {
     // ② 试探。`total_len` / `accept_ranges` / 验证子只有这里拿得到 —— **E13②** 正是因此判定
     //    简报那个 `Config{resume: Decision}` 站不住：`Fresh` 里一个事实都没有。
     let prelude_max = PROBE_READ_BYTES;
-    let probed = probe::run_with_limiter(&task, &client, prelude_max, Some(&limiter))?;
+    let probed = probe::run_with_limiter(&task, &client, prelude_max, Some(&limiter));
+    if pause.is_some_and(Path::is_file) {
+        return Ok(None);
+    }
+    let probed = probed?;
     let facts = probed.facts();
 
     // ③ 判定 ⇒ 执行计划（`Abort` 在这里变成 `Err`，**一个字节都还没碰过**）。
@@ -651,6 +672,17 @@ pub fn run(task: &Task, cfg: Config) -> Result<Report> {
         facts.accept_ranges,
         task.ignore_mtime(),
     );
+    let resume_identity = if let Some(saved) = plan.resume_validator.as_ref()
+        && !plan.seed.is_empty()
+    {
+        let etag = resume::strong_etag(saved.etag.as_deref()).context("续传缺少强 ETag")?;
+        Some(Arc::new(fetch::ResumeIdentity {
+            final_url: reqwest::Url::parse(&facts.final_url)?,
+            etag: etag.to_owned(),
+        }))
+    } else {
+        None
+    };
     let mut seed = plan.seed;
     let mut stats = plan.stats;
 
@@ -732,6 +764,7 @@ pub fn run(task: &Task, cfg: Config) -> Result<Report> {
         seed,
         fresh_reason: plan.fresh_reason,
         if_range,
+        resume_identity,
         limiter,
         started,
     })?;
@@ -746,8 +779,12 @@ pub fn run(task: &Task, cfg: Config) -> Result<Report> {
     }
     // 开工先落一份断点：从这一刻起"任意时刻被杀都能续"才真的成立（spec §4）。
     engine.initial_save()?;
-    let stop = engine.drive();
-    engine.finish(stop)
+    let stop = engine.drive(pause);
+    if matches!(stop, Stop::Paused) {
+        engine.save_on_pause()?;
+        return Ok(None);
+    }
+    engine.finish(stop).map(Some)
 }
 
 /// 引擎对一份 `Decision` 的执行计划。**`Abort` 变成 `Err(原因)` 且调用方还没碰过任何文件**
@@ -1171,6 +1208,7 @@ struct WorkerSpawn {
     body: fetch::BodyShape,
     /// R17：这一轮每一条窗口请求要带的 `If-Range`；`None` = 不发。一次运行内不变。
     if_range: Option<Arc<str>>,
+    resume_identity: Option<Arc<fetch::ResumeIdentity>>,
     /// R18：所有 worker 共用的漏桶。
     limiter: Arc<RateLimiter>,
     /// A4/R21：这一枪写到哪（含端点）。worker 每写一块更新，engine 在下次 `Connected` 前读它。
@@ -1213,6 +1251,7 @@ fn worker_loop(spawn: WorkerSpawn) {
         total_len,
         body,
         if_range,
+        resume_identity,
         limiter,
         progress,
     } = spawn;
@@ -1224,7 +1263,7 @@ fn worker_loop(spawn: WorkerSpawn) {
             Job::Fetch { iv, rate_bps } => {
                 // `run_window` 里的 `Err` 只有一种来源：`store.write_at` 失败（网络失败它自己折成
                 // `Outcome::Failed`）。所以上抛的就是"落盘坏了"这一件事，主线程据此停整个任务。
-                let outcome = fetch::run_window_with_limits(
+                let outcome = fetch::run_window_checked(
                     &client,
                     &task,
                     iv,
@@ -1236,6 +1275,7 @@ fn worker_loop(spawn: WorkerSpawn) {
                     if_range.as_deref(),
                     Some(&limiter),
                     Some(&progress),
+                    resume_identity.as_deref(),
                 );
                 if reports
                     .send(WorkerReport {
@@ -1254,6 +1294,7 @@ fn worker_loop(spawn: WorkerSpawn) {
 
 /// 主循环。持有 `Scheduler`、`Store`、退避时钟与保存节奏，是**唯一**写断点文件的人（spec §4）。
 struct Engine {
+    resume_guarded: bool,
     task: Arc<Task>,
     cfg: Config,
     /// `client` **不在这里**：客户端只在 `Engine::new` 里被克隆给每条 worker 线程，
@@ -1335,6 +1376,7 @@ impl Engine {
             seed,
             fresh_reason,
             if_range,
+            resume_identity,
             limiter,
             started,
         } = launch;
@@ -1377,6 +1419,7 @@ impl Engine {
                 total_len,
                 body,
                 if_range: if_range.clone(),
+                resume_identity: resume_identity.clone(),
                 limiter: Arc::clone(&limiter),
                 progress: Arc::clone(&progress),
             };
@@ -1414,6 +1457,7 @@ impl Engine {
         };
         let now = Instant::now();
         let mut engine = Engine {
+            resume_guarded: resume_identity.is_some(),
             task,
             cfg,
             store,
@@ -1712,8 +1756,8 @@ impl Engine {
     }
 
     /// 主循环。
-    fn drive(&mut self) -> Stop {
-        let stop = self.pump();
+    fn drive(&mut self, pause: Option<&Path>) -> Stop {
+        let stop = self.pump(pause);
         // 判据⑦的第二处、也是最后一处：**收尾那一拍再交一次终值**。
         // 放在这里而不是 `finish` 里：`finish` 有两支直接 `bail`（落盘/断点坏了），那种时候
         // 观察者照样该看到"停在哪一格"；而此刻所有结论都已经记完账，这一发就是本轮的终值。
@@ -1722,8 +1766,11 @@ impl Engine {
     }
 
     /// 循环本体（`drive` 是它的包装，只为在出口处补那一发终值快照）。
-    fn pump(&mut self) -> Stop {
+    fn pump(&mut self, pause: Option<&Path>) -> Stop {
         loop {
+            if pause.is_some_and(Path::is_file) {
+                return Stop::Paused;
+            }
             if let Some(worker) = self.dead_busy_worker() {
                 return Stop::WorkerGone {
                     worker: Some(worker),
@@ -1744,7 +1791,10 @@ impl Engine {
             if let Some(stop) = self.save_if_due() {
                 return stop;
             }
-            let waited = self.wait_duration();
+            let mut waited = self.wait_duration();
+            if pause.is_some() {
+                waited = waited.min(Duration::from_millis(150));
+            }
             match self.reports.recv_timeout(waited) {
                 Ok(rep) => {
                     if let Some(stop) = self.on_report(rep) {
@@ -1762,6 +1812,11 @@ impl Engine {
 
     /// 一条 worker 结论的全部后续：记账、喂事件、安排退避。交回 `Some(stop)` 表示主循环该停了。
     fn on_report(&mut self, rep: WorkerReport) -> Option<Stop> {
+        if self.resume_guarded
+            && matches!(rep.outcome, Ok(Outcome::Failed(FailKind::ValidatorChanged)))
+        {
+            return Some(Stop::ResumeChanged);
+        }
         let WorkerReport {
             worker,
             iv,
@@ -1835,6 +1890,27 @@ impl Engine {
             }
         }
         dead
+    }
+
+    fn save_on_pause(&mut self) -> Result<()> {
+        // Even a worker blocked in a network read can no longer write. Its
+        // cursor and the completed ranges now describe a stable on-disk file.
+        self.store.freeze_and_flush()?;
+        let previously_confirmed = coverage_bytes(&self.sched.snapshot_intervals());
+        self.sync_in_flight_progress();
+        for worker in 0..self.current.len() {
+            if self.current[worker].is_some() {
+                let event = Event::WindowDone { worker };
+                self.record(TraceStep::Fed(event));
+                self.sched.on(event);
+            }
+        }
+        let delivered =
+            coverage_bytes(&self.sched.snapshot_intervals()).saturating_sub(previously_confirmed);
+        self.stats.bytes_delivered = self.stats.bytes_delivered.saturating_add(delivered);
+        // Do not wait for network reads on the CLI pause path. The job process
+        // exits after this write and the GUI waits for that exit before resuming.
+        self.save_state().context("保存暂停断点失败")
     }
 
     /// 收尾：flush 一次 → 落最终断点 → 判两本账 → 校验 → 按 `--keep-state` 删不删。
@@ -1914,6 +1990,10 @@ impl Engine {
                     "归属已定但盘上只有 {on_disk}/{} 字节（E7：覆盖集不算已写字节数）",
                     self.total_len
                 ),
+                Stop::ResumeChanged => {
+                    "续传响应与断点不符（If-Range / If-Match）；已保留断点。".into()
+                }
+                Stop::Paused => unreachable!("pause bypasses normal completion"),
                 Stop::StoreFailed(_) | Stop::StateFailed(_) => {
                     unreachable!("上面已经用 fatal 提前 bail")
                 }
@@ -2932,6 +3012,7 @@ mod tests {
         let sched = Scheduler::new(total_len, cfg.min_seg);
         let saved_pending = sched.pending_bytes();
         let engine = Engine {
+            resume_guarded: false,
             task,
             cfg,
             store,
@@ -3063,7 +3144,7 @@ mod tests {
                 Outcome::Failed(FailKind::Http(503)),
             ))
             .expect("投结论");
-        let stop = fx.engine.drive();
+        let stop = fx.engine.drive(None);
 
         assert!(
             matches!(
@@ -3139,7 +3220,7 @@ mod tests {
         };
 
         let started = Instant::now();
-        let stop = fx.engine.drive();
+        let stop = fx.engine.drive(None);
         let elapsed = started.elapsed();
         pacer.join().expect("节拍线程要收得回来");
         assert!(
@@ -3227,7 +3308,7 @@ mod tests {
             })
         };
 
-        let stop = fx.engine.drive();
+        let stop = fx.engine.drive(None);
         pacer.join().expect("节拍线程要收得回来");
         assert!(
             matches!(stop, Stop::RetriesExhausted { .. }),
@@ -3318,7 +3399,7 @@ mod tests {
                 Outcome::Failed(FailKind::Http(503)),
             ))
             .expect("投结论");
-        let stop = fx.engine.drive();
+        let stop = fx.engine.drive(None);
         assert!(
             matches!(stop, Stop::RetriesExhausted { .. }),
             "夹具该收工：{stop:?}"

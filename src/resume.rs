@@ -47,11 +47,11 @@
 //! | — | `existing` 为 `None`（没有断点文件，含 `--no-resume`） | `Fresh { reason: None }` |
 //! | ① | `snap.needs_secret && task.password.is_none()` | `Abort(原因)` |
 //! | ①b | 断点里的请求视图 `snap.task` 与本次 `task` 相比，`url`/`referer`/`cookies`/`data_file`/`user` 任一处不符（**不比** `flags`、`dir`/`name`、`password`：见「①b 的字段集」） | `Fresh { reason }` |
-//! | ② | `snap.validator.final_url != probe.final_url` | `Fresh { reason }` |
+//! | ② | 最终 URL 变化。同源同路径的查询参数变化可用相同强 ETag、长度和 Range 验证 | 已验证时继续；证据不足且已有区间时保留断点 |
 //! | ③ | 第一步：两边都有 ETag 且不等 ⇒ `Fresh`（`ignore_mtime` 救不了这一条）。第二步：**不论 ETag 是相等还是缺**，再按 `Option` 整体比一次 Last-Modified，不等 ⇒ `Fresh`；本次任务带 `ignore_mtime` 时整步跳过 | 任一步不符则 `Fresh { reason }` |
 //! | ④ | `snap.validator.total_len != probe.total_len` | `Fresh { reason }` |
 //! | ⑤ | `!probe.accept_ranges && snap.segments.len() > 1` | `Fresh { reason }` |
-//! | ⑥ | 以上全过 | `Resume(snap)`（原样交回，不改一个字节） |
+//! | ⑥ | 已有区间时两次响应须用相同的强 ETag 确认内容一致 | 证据不足时保留断点，验证通过则原样交回 |
 //!
 //! 顺序是有意的：越靠前的判据越根本。口令缺失（①）时谈"资源是不是同一个"没有意义；请求本身换了（①b）
 //! 时连"服务器那份文件变没变"都无从谈起 —— 两侧确认字节的**不是同一次请求**；重定向换了目标（②）
@@ -135,7 +135,7 @@
 //! 而豁免不影响 ETag 那一步。计划散文建议改为「ETag 两者都有则**以 ETag 为准（不等即重来，ignore_mtime 无效）**，
 //! 之后再按 `ignore_mtime` 决定是否比 Last-Modified」—— 见报告里的勘误候选 E10。
 //!
-//! **裁定 2（两边都没有任何验证子）**：`S`、`P` 的 ETag 与 Last-Modified 全缺 ⇒ 只用 ④ 的长度判。
+//! 已写过数据的断点要求相同的强 ETag。长度相同只确认区间有效，无法证明内容一致。
 //! 简报的七支没覆盖这一支。取"放行到 ④"而不是"一律重来"，理由：这种服务器上一轮也拿不到任何可比对的值，
 //! 拒了就没有任何旗标能让它续传（`--ignore-mtime` 帮不上，因为压根没有 mtime 可比），而用户的代价是
 //! 一整份重下且没有解释；长度 + 最终 URL 是这条链路上仅剩的、也确实是 spec 让 ④ 承担的那道兜底。
@@ -210,11 +210,8 @@ pub enum Decision {
 /// Last-Modified 只在本次**没开** `--ignore-mtime` 时用 —— 开了还发它，等于让对端按时间戳
 /// 把"用户明确说可以忽略"的变化重新判成重来。
 pub fn if_range_value(validator: &Validator, ignore_mtime: bool) -> Option<String> {
-    if let Some(etag) = validator.etag.as_deref() {
-        let etag = etag.trim();
-        if etag.len() >= 2 && etag.starts_with('"') && etag.ends_with('"') {
-            return Some(etag.to_string());
-        }
+    if let Some(etag) = strong_etag(validator.etag.as_deref()) {
+        return Some(etag.to_string());
     }
     if !ignore_mtime && let Some(lm) = validator.last_modified.as_deref() {
         let lm = lm.trim();
@@ -224,6 +221,38 @@ pub fn if_range_value(validator: &Validator, ignore_mtime: bool) -> Option<Strin
     }
     None
 }
+
+pub(crate) fn strong_etag(value: Option<&str>) -> Option<&str> {
+    let tag = value?.trim();
+    let opaque = tag.strip_prefix('"')?.strip_suffix('"')?;
+    opaque
+        .bytes()
+        .all(|byte| byte == b'!' || (b'#'..=b'~').contains(&byte) || byte >= 0x80)
+        .then_some(tag)
+}
+
+pub(crate) fn same_resource_scope(saved: &reqwest::Url, current: &reqwest::Url) -> bool {
+    saved.origin() == current.origin() && saved.path() == current.path()
+}
+
+fn same_strong_etag(saved: &Validator, current: &ProbeFacts) -> bool {
+    matches!(
+        (strong_etag(saved.etag.as_deref()), strong_etag(current.etag.as_deref())),
+        (Some(saved), Some(current)) if saved == current
+    )
+}
+
+fn only_query_changed(saved: &str, current: &str) -> bool {
+    let (Ok(saved), Ok(current)) = (reqwest::Url::parse(saved), reqwest::Url::parse(current))
+    else {
+        return false;
+    };
+    same_resource_scope(&saved, &current)
+        && saved.query() != current.query()
+        && saved.fragment() == current.fragment()
+}
+
+const UNVERIFIED: &str = "服务器无法用相同的强 ETag 确认文件一致。已保留目标文件和断点；确认要从头下载时可用 --no-resume。";
 
 /// 纯函数判定。`existing` = `state::load(state::path_for(&task.target_path()))?` 的结果，
 /// `probe` = `probe::run(..)?.facts()`；`--no-resume` 由调用方折成 `existing = None`（spec §4）。
@@ -263,7 +292,16 @@ pub fn decide(task: &Task, existing: Option<Snapshot>, probe: &ProbeFacts) -> De
     //    写进文件的历史**（pre-H2 写的那份、或用当时没覆盖到的变形骗过写侧闸写进去的那份都可能
     //    带着口令）。命中 ⇒ 结论照旧 `Fresh`（读侧的目的就是"别把口令印到终端"，不是"别让任务跑"），
     //    被换掉的只有句子里的**值**；未命中 ⇒ 下面那三条原因逐字不变，**诊断一口都不许吃掉**。
-    if snap.validator.final_url != probe.final_url {
+    let query_changed = only_query_changed(&snap.validator.final_url, &probe.final_url);
+    let verified_etag = same_strong_etag(&snap.validator, probe);
+    let verified_rotation = query_changed
+        && verified_etag
+        && probe.accept_ranges
+        && snap.validator.total_len == probe.total_len;
+    if snap.validator.final_url != probe.final_url && !verified_rotation {
+        if query_changed && !snap.segments.is_empty() && !verified_etag {
+            return Decision::Abort(UNVERIFIED.into());
+        }
         if carries_our_password(&snap.validator.final_url, task.password.as_deref()) {
             return fresh(
                 "最终 URL 与断点不符（断点里那一份带着本任务的凭据形状，两个值都不回显）：\
@@ -273,7 +311,12 @@ pub fn decide(task: &Task, existing: Option<Snapshot>, probe: &ProbeFacts) -> De
         }
         return fresh(format!(
             "最终 URL 与断点不符（断点 {} → 现在 {}）：重定向把请求带到了别处，已确认的字节不再属于同一个资源，从头下载",
-            snap.validator.final_url, probe.final_url
+            snap.validator
+                .final_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default(),
+            probe.final_url.split(['?', '#']).next().unwrap_or_default()
         ));
     }
 
@@ -338,6 +381,10 @@ pub fn decide(task: &Task, existing: Option<Snapshot>, probe: &ProbeFacts) -> De
             "服务器现在不支持 Range，而断点里有 {} 段互不相连的进度：这种进度接不上，从头下载",
             snap.segments.len()
         ));
+    }
+
+    if !snap.segments.is_empty() && !verified_etag {
+        return Decision::Abort(UNVERIFIED.into());
     }
 
     // ⑥ 全部判据都同意：原样交回，一个字段都不改（账归 Task 8 记）。
@@ -492,6 +539,80 @@ mod tests {
         got
     }
 
+    #[test]
+    fn partial_download_needs_a_matching_strong_etag() {
+        for (saved, current) in [
+            (None, None),
+            (Some("\"current\""), None),
+            (None, Some("\"current\"")),
+            (Some("W/\"current\""), Some("W/\"current\"")),
+        ] {
+            let checkpoint = snap_multi(val_opt(saved, None, 100, URL), 1);
+            let observed = facts(current, None, 100, URL, true);
+            assert!(
+                matches!(
+                    decide(&task_plain(), Some(checkpoint), &observed),
+                    Decision::Abort(_)
+                ),
+                "cannot safely reuse bytes with {saved:?} and {current:?}"
+            );
+        }
+        let tag = Some("\"current\"");
+        let checkpoint = snap_multi(val_opt(tag, None, 100, URL), 1);
+        assert!(matches!(
+            decide(
+                &task_plain(),
+                Some(checkpoint),
+                &facts(tag, None, 100, URL, true)
+            ),
+            Decision::Resume(_)
+        ));
+    }
+
+    #[test]
+    fn signed_redirect_query_can_rotate_for_the_same_strong_representation() {
+        let saved_url = "https://cdn.example.org/file.bin?expires=1";
+        let rotated = "https://cdn.example.org/file.bin?expires=2";
+        let tag = Some(r#""same-file""#);
+        let mut saved = snap_multi(val_opt(tag, None, 100, saved_url), 1);
+        saved.task.url = URL.into();
+        assert!(matches!(
+            decide(
+                &task_plain(),
+                Some(saved.clone()),
+                &facts(tag, None, 100, rotated, true)
+            ),
+            Decision::Resume(_)
+        ));
+        for (etag, url, length, ranges) in [
+            (None, rotated, 100, true),
+            (Some(r#""replacement""#), rotated, 100, true),
+            (
+                tag,
+                "https://elsewhere.example.org/file.bin?expires=2",
+                100,
+                true,
+            ),
+            (
+                tag,
+                "https://cdn.example.org/other.bin?expires=2",
+                100,
+                true,
+            ),
+            (tag, rotated, 99, true),
+            (tag, rotated, 100, false),
+        ] {
+            assert!(!matches!(
+                decide(
+                    &task_plain(),
+                    Some(saved.clone()),
+                    &facts(etag, None, length, url, ranges)
+                ),
+                Decision::Resume(_)
+            ));
+        }
+    }
+
     /// 取结论里的那句话（`Resume` 没有理由 ⇒ `None`）。
     fn reason(d: &Decision) -> Option<&str> {
         match d {
@@ -564,16 +685,16 @@ mod tests {
             matches!(
                 decide(
                     &task_plain(),
-                    Some(snap_multi(val("E", "L", 100, URL), 2)),
-                    &base()
+                    Some(snap_multi(val(r#""E""#, "L", 100, URL), 2)),
+                    &facts(Some(r#""E""#), Some("L"), 100, URL, true)
                 ),
                 Decision::Resume(_)
             ),
             "{:?}：Range 可用时多段进度是本工具的正常形状",
             decide(
                 &task_plain(),
-                Some(snap_multi(val("E", "L", 100, URL), 2)),
-                &base()
+                Some(snap_multi(val(r#""E""#, "L", 100, URL), 2)),
+                &facts(Some(r#""E""#), Some("L"), 100, URL, true)
             )
         );
     }
@@ -1112,7 +1233,7 @@ mod tests {
 
     #[test]
     fn one_row_progress_resumes_even_when_the_server_refuses_ranges() {
-        let mut no_ranges = base();
+        let mut no_ranges = facts(Some(r#""E""#), Some("L"), 100, URL, true);
         no_ranges.accept_ranges = false;
         // 起点为 0 的一条连续前缀：不认 Range 的服务器本来就只能产出这种形状。
         let prefix = snap_with_rows(100, &[(0, 59)]);
@@ -1133,7 +1254,7 @@ mod tests {
         assert!(matches!(
             decide(
                 &task_plain(),
-                Some(snap(val("E", "L", 100, URL))),
+                Some(snap(val(r#""E""#, "L", 100, URL))),
                 &no_ranges
             ),
             Decision::Resume(_)
@@ -1154,7 +1275,7 @@ mod tests {
             .iter()
             .map(|&(start, end)| SegView::from(Interval { start, end }))
             .collect::<Vec<_>>();
-        Snapshot::stub_for_test(val("E", "L", total_len, URL), rows)
+        Snapshot::stub_for_test(val(r#""E""#, "L", total_len, URL), rows)
     }
 
     // ---- 裁定 3：只有本次任务的旗标说话，旧文件里记的那份不参与判定 ----
@@ -1220,8 +1341,12 @@ mod tests {
 
     #[test]
     fn resume_hands_the_snapshot_back_untouched() {
-        let original = snap_multi(val("E", "L", 100, URL), 3);
-        let d = decide(&task(), Some(original.clone()), &base());
+        let original = snap_multi(val(r#""E""#, "L", 100, URL), 3);
+        let d = decide(
+            &task(),
+            Some(original.clone()),
+            &facts(Some(r#""E""#), Some("L"), 100, URL, true),
+        );
         let Decision::Resume(got) = d else {
             panic!("这一支该续：{d:?}")
         };

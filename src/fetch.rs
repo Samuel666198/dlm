@@ -246,7 +246,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::StatusCode;
 use reqwest::blocking::{Body, Client, Request};
-use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, ETAG, IF_MATCH, IF_RANGE, RANGE};
 
 use crate::consts::{WINDOW_BYTES, WINDOW_MAX_TIMEOUT_SECS, WINDOW_MIN_TIMEOUT_SECS};
 use crate::probe;
@@ -825,6 +825,31 @@ pub fn run_window_with_limits(
     limiter: Option<&RateLimiter>,
     progress: Option<&AtomicU64>,
 ) -> Result<Outcome> {
+    run_window_checked(
+        agent, task, iv, store, rate_bps, total_len, cap, shape, if_range, limiter, progress, None,
+    )
+}
+
+pub(crate) struct ResumeIdentity {
+    pub final_url: reqwest::Url,
+    pub etag: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_window_checked(
+    agent: &Client,
+    task: &Task,
+    iv: Interval,
+    store: &Store,
+    rate_bps: u64,
+    total_len: u64,
+    cap: &EndCap,
+    shape: BodyShape,
+    if_range: Option<&str>,
+    limiter: Option<&RateLimiter>,
+    progress: Option<&AtomicU64>,
+    identity: Option<&ResumeIdentity>,
+) -> Result<Outcome> {
     // 与 `probe::run` / `state::Snapshot::from_task` 同一个立场：规则只住在 `Task::validate()` 一处，
     // 但**发请求**这一刻是第二个强制点。明文 HTTP + 口令的任务到不了网络（用例
     // `the_password_gate_is_enforced_before_fetch_touches_the_wire` 用服务端日志钉"拒在上网之前"）。
@@ -851,7 +876,11 @@ pub fn run_window_with_limits(
 
     // 这一枪的形状在**上网之前**就定完：`Range`、整请求期限、读上界（[`plan_shot`]）。
     let plan = plan_shot(iv, total_len, rate_bps, shape);
-    let req = build_request(agent, task, &plan.range, plan.budget, if_range)?;
+    let mut req = build_request(agent, task, &plan.range, plan.budget, if_range)?;
+    if let Some(identity) = identity {
+        req.headers_mut()
+            .insert(IF_MATCH, probe::header_value(&identity.etag, "If-Match")?);
+    }
     let mut resp = match agent.execute(req) {
         Ok(resp) => resp,
         Err(e) => {
@@ -878,6 +907,32 @@ pub fn run_window_with_limits(
     }
 
     let status = resp.status();
+    if let Some(identity) = identity {
+        let actual = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok());
+        let moved = !crate::resume::same_resource_scope(&identity.final_url, resp.url());
+        let unverified_body = status.is_success() && actual != Some(identity.etag.as_str());
+        let different_length = status == StatusCode::PARTIAL_CONTENT
+            && resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(probe::content_range_total)
+                != Some(total_len);
+        if moved
+            || unverified_body
+            || different_length
+            || matches!(
+                status,
+                StatusCode::PRECONDITION_FAILED | StatusCode::RANGE_NOT_SATISFIABLE
+            )
+        {
+            return Ok(Outcome::Failed(FailKind::ValidatorChanged));
+        }
+    }
+
     // R17：发了 If-Range 还回 200 ⇒ 对端说验证器变了（或不支持 If-Range）。这一枪一个字节都不许写；
     // 它不是裁定 6 的退化路径（那条只在**没发** If-Range 时成立）。
     if status == StatusCode::OK && if_range.is_some() {
@@ -970,18 +1025,12 @@ pub fn run_window_with_limits(
         // （`write_all` 可能部分成功后才报错），把它记进 `Advanced` 就是让 `Progress` 说瞎话。
         // 已确认的字节仍在盘上，而盘上的真相归 `store.len()`（E7/E8），不归本函数的返回值。
         let wrote = store
-            .write_at(cursor, &slice[..take])
+            .write_at_tracking(cursor, &slice[..take], progress)
             .with_context(|| format!("把窗口的字节写到偏移 {cursor} 失败"))?;
         // `saturating_add`（本轮 drive-by）：`cursor` 是本模块唯一的进度真相，它不许在加法上回绕。
         // 今天 `wrote <= take <= CHUNK_BYTES` 远不到 `u64` 的上界，可一旦哪里算错了，debug 构建会
         // panic（release 构建会**绕回 0**，然后从文件开头重写下整段）。这一条不改变任何可达行为。
         cursor = cursor.saturating_add(wrote as u64);
-        if let Some(progress) = progress
-            && wrote > 0
-        {
-            // 含端点的"已写到哪"；engine 在下次 Connected 前读它，split_tail 就不会切到光标后面。
-            progress.store(cursor - 1, Ordering::Release);
-        }
     }
 
     let bytes = written(iv, cursor);

@@ -336,9 +336,10 @@ pub fn run(
 
     // ① 元信息：先有名字，日志和落点才说得清。
     // Cookie 落成临时文件，用完即删。
+    let pause = crate::proc::pause_file();
     let cookie_file = cookie
         .filter(|c| !c.trim().is_empty())
-        .map(|header| -> Result<std::path::PathBuf> {
+        .map(|header| -> Result<TemporaryCookies> {
             let host = host_of(url);
             if host.is_empty() {
                 return Err(crate::failure::Failure::new(
@@ -352,14 +353,17 @@ pub fn run(
                 std::process::id(),
                 crate::queue::now_secs()
             ));
-            std::fs::write(&path, cookies_file(header, &host))
-                .with_context(|| format!("写临时 cookie 文件失败：{}", path.display()))?;
-            Ok(path)
+            TemporaryCookies::create(path, &cookies_file(header, &host))
         })
         .transpose()?;
-    let cookies = cookie_file.as_deref();
+    let cookies = cookie_file.as_ref().map(|file| file.0.as_path());
 
-    let info_out = spawn_capture(&tool, &argv_info(url, cookies))?;
+    let Some(info_out) = spawn_capture(&tool, &argv_info(url, cookies), pause.as_deref())? else {
+        return Ok(crate::proc::report_paused(wants_json));
+    };
+    if pause.as_deref().is_some_and(Path::is_file) {
+        return Ok(crate::proc::report_paused(wants_json));
+    }
     if !info_out.status.success() {
         bail!(
             "yt-dlp 提取信息失败（退出码 {:?}）：\n{}",
@@ -390,7 +394,7 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
-    crate::proc::no_window(&mut child);
+    crate::proc::prepare_video_child(&mut child);
     // 让 Python 的 stdio 一律 UTF-8。
     //
     // 实测（2026-11-27）：yt-dlp 的 stdout 被接成管道时，Python 按系统本地编码
@@ -404,6 +408,8 @@ pub fn run(
     let mut child = child
         .spawn()
         .with_context(|| format!("启动 yt-dlp 失败（{}）", tool.display()))?;
+
+    let watcher = crate::proc::VideoPause::start(&child, pause.as_deref());
 
     // stderr 必须**真的读出来**：只 pipe 不读有两个后果 ——
     // ① 管道缓冲区（约 64 KiB）填满后 yt-dlp 会阻塞在 write 上，下载假死；
@@ -461,6 +467,12 @@ pub fn run(
         }
     }
     let status = child.wait().context("等待 yt-dlp 结束失败")?;
+    if watcher.is_some_and(crate::proc::VideoPause::finish) {
+        if let Some(reader) = stderr_tail {
+            let _ = reader.join();
+        }
+        return Ok(crate::proc::report_paused(wants_json));
+    }
     if !quiet && !wants_json && last_pct.is_some() {
         // 原地覆盖那一行要换行收尾；quiet 模式每档都是独立行，不需要。
         println!();
@@ -496,22 +508,55 @@ pub fn run(
             None => println!("下载完成  目标目录：{}", dir.display()),
         }
     }
-    // 临时 cookie 文件不留痕：里面是登录态，比下载的文件更敏感。
-    if let Some(path) = &cookie_file {
-        let _ = std::fs::remove_file(path);
-    }
     Ok(0)
 }
 
-fn spawn_capture(tool: &Path, args: &[String]) -> Result<std::process::Output> {
+struct TemporaryCookies(std::path::PathBuf);
+
+impl TemporaryCookies {
+    fn create(path: std::path::PathBuf, content: &str) -> Result<Self> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).context("创建临时 Cookie 文件失败")?;
+        let guard = Self(path);
+        let written = file.write_all(content.as_bytes());
+        drop(file);
+        written.context("写临时 Cookie 文件失败")?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TemporaryCookies {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn spawn_capture(
+    tool: &Path,
+    args: &[String],
+    pause: Option<&Path>,
+) -> Result<Option<std::process::Output>> {
     let mut cmd = Command::new(tool);
     cmd.args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8");
-    crate::proc::no_window(&mut cmd);
-    cmd.output()
-        .with_context(|| format!("启动 yt-dlp 失败（{}）", tool.display()))
+    crate::proc::prepare_video_child(&mut cmd);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("启动 yt-dlp 失败（{}）", tool.display()))?;
+    let watcher = crate::proc::VideoPause::start(&child, pause);
+    let output = child.wait_with_output().context("等待 yt-dlp 元信息失败")?;
+    Ok((!watcher.is_some_and(crate::proc::VideoPause::finish)).then_some(output))
 }
 
 /// 原子写一份进度小文件：`{"total_len":N,"delivered":M}`。

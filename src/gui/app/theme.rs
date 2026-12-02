@@ -314,6 +314,7 @@ pub fn status_style(status: &str) -> (&'static str, Color32, Color32) {
     match status {
         "running" => ("下载中", accent_ink(), accent_soft()),
         "queued" => ("排队中", warn(), warn_soft()),
+        "pausing" => ("正在暂停", warn(), warn_soft()),
         "paused" => ("已暂停", warn(), warn_soft()),
         "done" => ("已完成", ok(), ok_soft()),
         "failed" => ("失败", bad(), bad_soft()),

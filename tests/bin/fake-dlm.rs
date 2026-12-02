@@ -80,12 +80,28 @@ fn main() {
         let _ = fs::write(&path, if has { "1" } else { "0" });
     }
 
+    if let Ok(expected) = env::var("DLM_FAKE_EXPECT_COOKIE") {
+        use std::io::Read;
+        let mut input = String::new();
+        let read = std::io::stdin().read_to_string(&mut input);
+        if !env::args().any(|arg| arg == "--cookie-stdin") || read.is_err() || input != expected {
+            std::process::exit(2);
+        }
+    }
+
     // 挂住一会儿：给"暂停"留出窗口（见文件头 DLM_FAKE_SLEEP_MS）。
     if let Ok(ms) = env::var("DLM_FAKE_SLEEP_MS")
         && let Ok(ms) = ms.trim().parse::<u64>()
         && ms > 0
     {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let pause = env::var_os("DLM_PAUSE_FILE").map(std::path::PathBuf::from);
+        while std::time::Instant::now() < end {
+            if pause.as_ref().is_some_and(|path| path.is_file()) {
+                std::process::exit(4);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     // 让 `--quiet` 之类的参数照收不误：本程序不解析，只是不因多余参数失败。

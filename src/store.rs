@@ -34,6 +34,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use anyhow::Context;
 
 /// 目标文件的唯一写者。跨线程共享用 `Arc<Store>`（`Store` 本身不可复制，也不该复制）；
@@ -43,6 +45,7 @@ pub struct Store {
     /// 模块外（Task 7 的 `run_window`、`tests/` 集成测试）只能经 `write_at` / `len` / `final_path`。
     pub(crate) file: Mutex<File>,
     path: PathBuf,
+    writes_closed: AtomicBool,
 }
 
 const _: fn() = || {
@@ -72,6 +75,7 @@ impl Store {
             .with_context(|| format!("打开目标文件失败：{}", path.display()))?;
         Ok(Store {
             file: Mutex::new(file),
+            writes_closed: AtomicBool::new(false),
             path: path.to_owned(),
         })
     }
@@ -84,7 +88,17 @@ impl Store {
     /// - 长度：`offset + bytes.len()` 超过当前长度时文件自然延长，中间空洞读作零；
     ///   零长度写不延长文件（Task 7 body 读空时交来空块是安全的）。
     pub fn write_at(&self, offset: u64, bytes: &[u8]) -> anyhow::Result<usize> {
+        self.write_at_tracking(offset, bytes, None)
+    }
+
+    pub(crate) fn write_at_tracking(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+        progress: Option<&AtomicU64>,
+    ) -> anyhow::Result<usize> {
         let mut file = self.handle();
+        anyhow::ensure!(!self.writes_closed.load(Ordering::Relaxed), "下载已暂停");
         file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("定位到偏移 {offset} 失败：{}", self.path.display()))?;
         file.write_all(bytes).with_context(|| {
@@ -94,7 +108,21 @@ impl Store {
                 self.path.display()
             )
         })?;
+        // Publish the successful write under the same lock used to freeze the file.
+        if let Some(progress) = progress
+            && !bytes.is_empty()
+        {
+            progress.store(offset + bytes.len() as u64 - 1, Ordering::Release);
+        }
         Ok(bytes.len())
+    }
+
+    pub(crate) fn freeze_and_flush(&self) -> anyhow::Result<()> {
+        {
+            let _file = self.handle();
+            self.writes_closed.store(true, Ordering::Relaxed);
+        }
+        self.flush()
     }
 
     /// 把这条句柄已写出的字节真正同步到磁盘：`File::sync_all`（**T3-A**）。

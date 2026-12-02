@@ -17,6 +17,7 @@ use crate::actions::CompletionAction;
 pub enum TaskStatus {
     Queued,
     Running,
+    Pausing,
     Paused,
     Done,
     Failed,
@@ -27,6 +28,7 @@ impl TaskStatus {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
+            Self::Pausing => "pausing",
             Self::Paused => "paused",
             Self::Done => "done",
             Self::Failed => "failed",
@@ -297,7 +299,7 @@ impl QueueStore {
         let now = now_secs();
         let mut changed = false;
         for task in &mut self.tasks {
-            if task.status == TaskStatus::Running {
+            if matches!(task.status, TaskStatus::Running | TaskStatus::Pausing) {
                 task.status = TaskStatus::Paused;
                 task.pid = None;
                 task.updated_at = now;

@@ -156,7 +156,10 @@ fn dispatch() -> Result<u8> {
         cfg.on_tick = Some(tick_sink());
     }
 
-    let rep = engine::run(&task, cfg)?;
+    let pause = dlm::proc::pause_file();
+    let Some(rep) = engine::run_with_pause(&task, cfg, pause.as_deref())? else {
+        return Ok(dlm::proc::report_paused(wants_json));
+    };
     let code = if wants_json {
         finish_json(&rep, &task)
     } else {

@@ -63,7 +63,16 @@ pub(crate) fn run(
     };
     loop {
         let mut changed = false;
-        match rx.recv_timeout(Duration::from_millis(500)) {
+        let poll_ms = if store
+            .tasks()
+            .iter()
+            .any(|task| task.status == TaskStatus::Pausing)
+        {
+            50
+        } else {
+            500
+        };
+        match rx.recv_timeout(Duration::from_millis(poll_ms)) {
             Ok(ticket) => {
                 // `ApplyRuntime` 不碰队列，所以它不走 `apply`（那条路返回"队列变没变"）。
                 // 换 tuning 与 gate 都在这儿做，且**立刻生效**：下一轮 `tick` 派发时就用新值。
@@ -211,14 +220,22 @@ fn apply(
             let Some(task) = store.find_mut(&id) else {
                 return false;
             };
-            if task.status == TaskStatus::Running
-                && let Some(mut child) = children.remove(&id)
-            {
-                let _ = child.kill();
+            if task.status == TaskStatus::Running {
+                if !children.contains_key(&id) {
+                    return false;
+                }
+                let path = pause_path(&task.log);
+                if let Err(err) = fs::File::create(&path) {
+                    note_in_log(&task.log, &format!("请求暂停失败：{err}"));
+                    return false;
+                }
+                task.status = TaskStatus::Pausing;
+                task.updated_at = queue::now_secs();
+                return true;
             }
-            reserved.remove(&id);
-            last_delivered.remove(&id);
-            if matches!(task.status, TaskStatus::Running | TaskStatus::Queued) {
+            if task.status == TaskStatus::Queued {
+                reserved.remove(&id);
+                last_delivered.remove(&id);
                 task.status = TaskStatus::Paused;
                 task.pid = None;
                 task.updated_at = queue::now_secs();
@@ -231,6 +248,9 @@ fn apply(
                 return false;
             };
             if matches!(task.status, TaskStatus::Paused | TaskStatus::Failed) {
+                if task.status == TaskStatus::Failed {
+                    task.attempts = 0;
+                }
                 task.status = TaskStatus::Queued;
                 task.pid = None;
                 task.exit_code = None;
@@ -247,6 +267,9 @@ fn apply(
             reserved.remove(&id);
             last_delivered.remove(&id);
             if let Some(task) = store.remove(&id) {
+                crate::gui::secrets::remove(&crate::gui::secrets::dir_for(&config.queue), &id);
+                let _ = fs::remove_file(pause_path(&task.log));
+                let _ = fs::remove_file(video_progress_path(&task.log));
                 let _ = fs::remove_file(task.log);
                 return true;
             }
@@ -308,8 +331,11 @@ pub(crate) enum FinishVerdict {
     Done,
     /// 配额到量（码 3）：回队列等窗口，**不计入重试轮数**。
     QuotaWait,
+    Paused,
     /// 值得再试（码 1 且还有额度）：等 `backoff` 秒后重排。
-    Retry { backoff: u64 },
+    Retry {
+        backoff: u64,
+    },
     /// 判失败，把决定权交回用户。
     Fail,
 }
@@ -323,6 +349,7 @@ pub(crate) fn finish_verdict(
     match code {
         Some(0) => FinishVerdict::Done,
         Some(3) => FinishVerdict::QuotaWait,
+        Some(code) if code == i32::from(crate::proc::PAUSED_EXIT_CODE) => FinishVerdict::Paused,
         // 码 2 是参数层（clap 用法错误或我们的边界校验）：重试必然同样失败。
         Some(2) => FinishVerdict::Fail,
         // 码 1 是"跑到结论但没下完"，也是唯一值得自动再试的一档。
@@ -395,6 +422,10 @@ fn note_in_log(path: &std::path::Path, message: &str) {
 ///
 /// 为什么挂在日志旁边：`TaskView` 已经带着日志路径，所以界面那一侧
 /// 不需要额外知道"进度文件在哪"—— 同一个目录、同一个名字前缀，删任务时一起删。
+fn pause_path(log: &std::path::Path) -> std::path::PathBuf {
+    log.with_extension("pause")
+}
+
 pub(crate) fn video_progress_path(log: &std::path::Path) -> std::path::PathBuf {
     let mut name = log.file_name().unwrap_or_default().to_os_string();
     name.push(".progress.json");
@@ -599,19 +630,32 @@ fn tick(
         // 视频任务的进度小文件用完即删：它只是这段时间的观测值，
         // 留着会让"删了任务又新建同名"读到上一次的陈旧进度。
         if let Some(task) = store.tasks().iter().find(|t| t.id == id) {
-            let path = video_progress_path(&task.log);
-            let _ = std::fs::remove_file(&path);
+            let _ = fs::remove_file(pause_path(&task.log));
+            if code != Some(i32::from(crate::proc::PAUSED_EXIT_CODE)) {
+                let _ = fs::remove_file(video_progress_path(&task.log));
+            }
         }
         // 任务结束，把 host 预算还回去。
         state.gate.give_back(&id);
         let now = queue::now_secs();
         if let Some(task) = store.find_mut(&id) {
-            let verdict = finish_verdict(
-                code,
-                task.attempts,
-                config.max_task_retries,
-                config.retry_backoff,
-            );
+            let verdict = if task.status == TaskStatus::Pausing {
+                match code {
+                    Some(0) => FinishVerdict::Done,
+                    Some(3) => FinishVerdict::Paused,
+                    Some(code) if code == i32::from(crate::proc::PAUSED_EXIT_CODE) => {
+                        FinishVerdict::Paused
+                    }
+                    _ => FinishVerdict::Fail,
+                }
+            } else {
+                finish_verdict(
+                    code,
+                    task.attempts,
+                    config.max_task_retries,
+                    config.retry_backoff,
+                )
+            };
             match verdict {
                 FinishVerdict::Done => {
                     task.status = TaskStatus::Done;
@@ -625,6 +669,7 @@ fn tick(
                     }
                 }
                 // 码 3 走配额等待，不是重试：`attempts` 不动，否则配额轮会吃掉重试额度。
+                FinishVerdict::Paused => task.status = TaskStatus::Paused,
                 FinishVerdict::QuotaWait => task.status = TaskStatus::Queued,
                 FinishVerdict::Retry { backoff } => {
                     task.status = TaskStatus::Queued;
@@ -634,8 +679,8 @@ fn tick(
                 FinishVerdict::Fail => {
                     task.status = TaskStatus::Failed;
                     task.hold_until = None;
-                    // 最终失败同样删：重试额度已经用完，不会再派发了。
-                    crate::gui::secrets::remove(&crate::gui::secrets::dir_for(&config.queue), &id);
+                    // A failed task can still be resumed manually. Retain its
+                    // encrypted credential until completion or removal.
                 }
             }
             task.exit_code = code;
@@ -781,6 +826,18 @@ fn tick(
         } else {
             None
         };
+        let pause = pause_path(&task.log);
+        if let Err(err) = fs::remove_file(&pause)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            note_in_log(&task.log, &format!("无法清理旧的暂停标记：{err}"));
+            if let Some(t) = store.find_mut(&task.id) {
+                t.status = TaskStatus::Failed;
+                t.updated_at = now;
+            }
+            changed = true;
+            continue;
+        }
         let mut command = Command::new(&config.dlm_exe);
         // 不加这个标志，这个 GUI 子系统进程起的控制台子进程会**分配一个新控制台**
         // —— 用户看到的就是下载时突然弹出黑色终端窗口（2026-11-27 报的）。
@@ -792,6 +849,7 @@ fn tick(
             // 但这里**原先一次都没调用过**：设置里填了代理，下载完全不走它。
             // 2026-11-27 实测：把代理填成一个必然拒绝连接的端口，下载照样成功）。
             .envs(child_env(tuning))
+            .env(crate::proc::PAUSE_FILE_ENV, pause)
             .stdin(if cookie.is_some() {
                 Stdio::piped()
             } else {

@@ -9699,8 +9699,11 @@ fn resuming_a_paused_task_actually_starts_it_again() -> anyhow::Result<()> {
             .text()?,
     )?;
     assert_eq!(paused["ok"], true, "{paused}");
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(status_of(&id)?, "paused");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while status_of(&id)? != "paused" {
+        anyhow::ensure!(Instant::now() < deadline, "task never acknowledged pause");
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
     // 3) 继续 —— 这里就是原来会永远卡住的地方
     let resumed: serde_json::Value = serde_json::from_str(
@@ -9766,6 +9769,7 @@ fn gui_encrypts_a_browser_cookie_instead_of_writing_it_plain() -> anyhow::Result
     }
 
     let dir = harness::tmp_dir("gui-cookie")?;
+    let counter = dir.path().join("calls.txt");
     let queue = dir.path().join("queue.json");
     let out_dir = dir.path().join("dl");
     let log_dir = dir.path().join("logs");
@@ -9793,10 +9797,15 @@ fn gui_encrypts_a_browser_cookie_instead_of_writing_it_plain() -> anyhow::Result
                 fake_dlm_str(),
                 "--concurrency",
                 "1",
+                "--max-task-retries",
+                "0",
                 "--headless",
                 "--token",
                 token,
             ])
+            .env("DLM_FAKE_COUNTER", &counter)
+            .env("DLM_FAKE_CODES", "1,0")
+            .env("DLM_FAKE_EXPECT_COOKIE", SECRET)
             .stdout(Stdio::null())
             .stderr(Stdio::from(gui_stderr))
             .spawn()
@@ -9902,6 +9911,47 @@ fn gui_encrypts_a_browser_cookie_instead_of_writing_it_plain() -> anyhow::Result
             );
         }
     }
+
+    let retry = client
+        .post(format!("{gui_base}/api/add?t={token}"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::json!({
+                "url": "https://example.invalid/retry-cookie.bin",
+                "name": "retry-cookie.bin",
+                "cookie": SECRET,
+            })
+            .to_string(),
+        )
+        .send()?
+        .text()?;
+    let retry: serde_json::Value = serde_json::from_str(&retry)?;
+    let retry_id = retry["id"].as_str().context("missing retry task")?;
+    let retry_secret = dir.path().join("secrets").join(format!("{retry_id}.bin"));
+    let state = |wanted: &str| {
+        let text = client
+            .get(format!("{gui_base}/api/tasks?t={token}"))
+            .send()
+            .ok()?
+            .text()
+            .ok()?;
+        let tasks: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+        tasks
+            .into_iter()
+            .find(|task| task["id"] == retry_id && task["status"] == wanted)
+    };
+    let failed = await_pause_test(|| state("failed"))?;
+    assert_eq!(failed["exit_code"], 1);
+    assert!(retry_secret.is_file());
+    client
+        .post(format!("{gui_base}/api/resume?t={token}"))
+        .header("content-type", "application/json")
+        .body(serde_json::json!({"id":retry_id}).to_string())
+        .send()?
+        .error_for_status()?;
+    let completed = await_pause_test(|| state("done"))?;
+    assert_eq!(completed["exit_code"], 0);
+    assert!(!retry_secret.exists());
 
     Ok(())
 }
@@ -11901,5 +11951,136 @@ fn a_quiet_video_run_still_records_what_it_is_doing() -> anyhow::Result<()> {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+struct PausableTestChild(std::process::Child);
+
+impl Drop for PausableTestChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn await_pause_test<T>(mut check: impl FnMut() -> Option<T>) -> anyhow::Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(result) = check() {
+            return Ok(result);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "pause regression test timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn desktop_pause_saves_bytes_written_by_a_still_active_window() -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let total = 5 * 1024 * 1024;
+    let origin = harness::spawn_scripted_peer(total, vec![], harness::Shot::Honest)?;
+    let dir = harness::tmp_dir("desktop-pause-checkpoint")?;
+    let pause = dir.path().join("pause.request");
+    let target = dir.path().join("paused.bin");
+    let checkpoint = dlm::state::path_for(&target);
+    let url = format!("{}/blob", origin.base());
+    let mut child = PausableTestChild(
+        Command::new(env!("CARGO_BIN_EXE_dlm"))
+            .args(["--url", &url, "--out-dir"])
+            .arg(dir.path())
+            .args([
+                "--out-name",
+                "paused.bin",
+                "--connections",
+                "1",
+                "--max-speed",
+                "1048576",
+                "--quiet",
+            ])
+            .env(dlm::proc::PAUSE_FILE_ENV, &pause)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let written = await_pause_test(|| {
+        let length = target.metadata().ok()?.len();
+        (checkpoint.is_file() && length >= PROBE_READ_BYTES + 128 * 1024).then_some(length)
+    })?;
+    std::fs::write(&pause, [])?;
+    let status = await_pause_test(|| child.0.try_wait().ok().flatten())?;
+    assert_eq!(status.code(), Some(i32::from(dlm::proc::PAUSED_EXIT_CODE)));
+    let snapshot = dlm::state::load(&checkpoint)?.context("missing pause checkpoint")?;
+    assert_eq!(snapshot.segments.len(), 1);
+    assert_eq!(snapshot.segments[0].start, 0);
+    assert!(snapshot.segments[0].end + 1 >= written);
+    assert_eq!(snapshot.segments[0].end + 1, target.metadata()?.len());
+
+    let completed = Command::new(env!("CARGO_BIN_EXE_dlm"))
+        .args(["--url", &url, "--out-dir"])
+        .arg(dir.path())
+        .args(["--out-name", "paused.bin", "--connections", "1", "--quiet"])
+        .output()?;
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    assert_eq!(harness::sha256_of(&target)?, harness::expected_sha(total));
+    Ok(())
+}
+
+#[test]
+fn pausing_video_stops_yt_dlp_descendants_and_removes_the_temporary_cookie() -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let dir = harness::tmp_dir("pause-video-tree")?;
+    let pause = dir.path().join("pause.request");
+    let heartbeat = dir.path().join("descendant.heartbeat");
+    let mut child = PausableTestChild(
+        Command::new(env!("CARGO_BIN_EXE_dlm"))
+            .args([
+                "--url",
+                "https://example.com/video",
+                "--video",
+                "--quiet",
+                "--cookie",
+                "dummy=synthetic",
+                "--out-dir",
+            ])
+            .arg(dir.path())
+            .env("DLM_YTDLP", env!("CARGO_BIN_EXE_fake-ytdlp"))
+            .env("FAKE_YTDLP_HEARTBEAT", &heartbeat)
+            .env(dlm::proc::PAUSE_FILE_ENV, &pause)
+            .env("TEMP", dir.path())
+            .env("TMP", dir.path())
+            .env("TMPDIR", dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    await_pause_test(|| heartbeat.is_file().then_some(()))?;
+    assert!(
+        std::fs::read_dir(dir.path())?
+            .flatten()
+            .any(|file| file.file_name().to_string_lossy().starts_with("dlm-ytdlp-"))
+    );
+    let started = Instant::now();
+    std::fs::write(&pause, [])?;
+    let status = await_pause_test(|| child.0.try_wait().ok().flatten())?;
+    assert_eq!(status.code(), Some(i32::from(dlm::proc::PAUSED_EXIT_CODE)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let last = std::fs::read(&heartbeat)?;
+    std::thread::sleep(Duration::from_millis(170));
+    assert_eq!(
+        std::fs::read(&heartbeat)?,
+        last,
+        "a video descendant kept running"
+    );
+    assert!(
+        !std::fs::read_dir(dir.path())?
+            .flatten()
+            .any(|file| file.file_name().to_string_lossy().starts_with("dlm-ytdlp-"))
+    );
     Ok(())
 }

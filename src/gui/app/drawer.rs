@@ -584,6 +584,7 @@ fn status_label(status: &str) -> &'static str {
     match status {
         "running" => "下载中",
         "queued" => "排队中",
+        "pausing" => "正在暂停",
         "paused" => "已暂停",
         "done" => "已完成",
         "failed" => "失败",

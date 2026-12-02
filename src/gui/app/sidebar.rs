@@ -154,7 +154,7 @@ pub(crate) fn is_active(filter: Option<&str>, key: &str) -> bool {
 fn matches_state(status: &str, key: &str) -> bool {
     match key {
         "all" => true,
-        "active" => matches!(status, "running" | "queued" | "paused"),
+        "active" => matches!(status, "running" | "pausing" | "queued" | "paused"),
         "done" => status == "done",
         "failed" => status == "failed",
         _ => true,

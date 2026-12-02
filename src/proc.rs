@@ -33,6 +33,118 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Private protocol between the GUI and its own download processes.
+pub const PAUSE_FILE_ENV: &str = "DLM_PAUSE_FILE";
+pub const PAUSED_EXIT_CODE: u8 = 4;
+
+pub fn pause_file() -> Option<std::path::PathBuf> {
+    std::env::var_os(PAUSE_FILE_ENV).map(Into::into)
+}
+
+pub fn report_paused(wants_json: bool) -> u8 {
+    if wants_json {
+        println!(
+            "{}",
+            crate::json_out::to_line(&crate::json_out::ok(serde_json::json!({"status":"paused"})))
+        );
+    } else {
+        println!("任务已暂停。");
+    }
+    PAUSED_EXIT_CODE
+}
+
+pub(crate) fn prepare_video_child(command: &mut Command) {
+    no_window(command);
+    command.env_remove(PAUSE_FILE_ENV);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
+fn terminate_video_tree(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("taskkill");
+        return no_window(&mut command)
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // Only the process group created for this yt-dlp invocation is signaled.
+        i32::try_from(pid).is_ok_and(|pid| unsafe { kill(-pid, 9) == 0 })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+pub(crate) struct VideoPause {
+    done: std::sync::mpsc::Sender<()>,
+    watcher: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl VideoPause {
+    pub(crate) fn start(
+        child: &std::process::Child,
+        path: Option<&std::path::Path>,
+    ) -> Option<Self> {
+        let path = path?.to_owned();
+        let pid = child.id();
+        #[cfg(windows)]
+        let process = {
+            use std::os::windows::io::AsHandle;
+            child.as_handle().try_clone_to_owned().ok()
+        };
+        let (done, stop) = std::sync::mpsc::channel();
+        let watcher = std::thread::spawn(move || {
+            #[cfg(windows)]
+            let _process = process;
+            loop {
+                match stop.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if path.is_file() && terminate_video_tree(pid) {
+                            return true;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        });
+        Some(Self {
+            done,
+            watcher: Some(watcher),
+        })
+    }
+
+    pub(crate) fn finish(mut self) -> bool {
+        let _ = self.done.send(());
+        self.watcher
+            .take()
+            .is_some_and(|watcher| watcher.join().unwrap_or(false))
+    }
+}
+
+impl Drop for VideoPause {
+    fn drop(&mut self) {
+        let _ = self.done.send(());
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

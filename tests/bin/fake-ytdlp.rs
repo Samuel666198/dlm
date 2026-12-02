@@ -13,6 +13,15 @@ use std::io::Write;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if args.first().is_some_and(|arg| arg == "--heartbeat-child") {
+        let path = std::env::var_os("FAKE_YTDLP_HEARTBEAT").unwrap();
+        for tick in 0..250 {
+            std::fs::write(&path, tick.to_string()).ok();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        return;
+    }
+
     // 元信息那一趟
     if args.iter().any(|a| a == "--dump-single-json") {
         if std::env::var_os("FAKE_YTDLP_INFO_FAIL").is_some() {
@@ -29,6 +38,15 @@ fn main() {
     if std::env::var_os("FAKE_YTDLP_FAIL").is_some() {
         eprintln!("ERROR: unable to download video data: HTTP Error 403");
         std::process::exit(3);
+    }
+
+    if std::env::var_os("FAKE_YTDLP_HEARTBEAT").is_some() {
+        let mut descendant = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--heartbeat-child")
+            .spawn()
+            .unwrap();
+        let _ = descendant.wait();
+        return;
     }
 
     // 下载那一趟：先一条"目的地"，再几条进度（第一条故意不是百分比，验解析器别乱认）
