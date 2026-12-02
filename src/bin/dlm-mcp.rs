@@ -129,14 +129,7 @@ fn resolve_endpoint_path(args: Vec<String>) -> Option<PathBuf> {
     }
     std::env::var_os(ENDPOINT_ENV)
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|base| {
-                PathBuf::from(base)
-                    .join("dlm")
-                    .join("gui")
-                    .join("endpoint.json")
-            })
-        })
+        .or_else(|| dlm::platform::data_dir().map(|base| base.join("gui/endpoint.json")))
 }
 
 fn read_endpoint(explicit: Option<&std::path::Path>) -> Result<Endpoint, String> {

@@ -309,6 +309,7 @@ function fmtBytes(bytes) {
 // 键必须与 src/host.rs 的 DIRECT_* 常量逐字一致（静态检查会核对两侧）。
 const DIRECT_REASON_TEXT = {
   "hls": "独立进程下载（流媒体），桌面端不显示",
+  "cookie-direct": "带登录凭证，已交给独立进程",
   "queue-unavailable": "桌面端未运行，已交给独立进程",
 };
 

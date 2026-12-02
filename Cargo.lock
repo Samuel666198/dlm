@@ -973,6 +973,7 @@ dependencies = [
  "anyhow",
  "clap",
  "eframe",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",

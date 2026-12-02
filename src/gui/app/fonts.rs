@@ -23,6 +23,7 @@ use std::sync::Arc;
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
 
 /// 按优先级尝试的系统字体。第一个读到的就用它当中文主字体。
+#[cfg(not(target_os = "macos"))]
 const CJK_CANDIDATES: &[(&str, &str)] = &[
     // (显示名, 绝对路径)
     ("Microsoft YaHei", r"C:\Windows\Fonts\msyh.ttc"),
@@ -43,10 +44,19 @@ const CJK_CANDIDATES: &[(&str, &str)] = &[
 ///
 /// 用户 2026-11-17 要求品牌位文字加粗，这里就加载雅黑粗体。
 /// `msyhbd.ttc` 是字体集合，索引 0 = 雅黑 Bold（实测本机 16.8 MB，存在）。
+#[cfg(not(target_os = "macos"))]
 const BOLD_CANDIDATES: &[(&str, &str)] = &[
     ("Microsoft YaHei Bold", r"C:\Windows\Fonts\msyhbd.ttc"),
     ("SimHei Bold", r"C:\Windows\Fonts\simhei.ttf"),
 ];
+
+#[cfg(target_os = "macos")]
+const CJK_CANDIDATES: &[(&str, &str)] =
+    &[("STHeiti Light", "/System/Library/Fonts/STHeiti Light.ttc")];
+
+#[cfg(target_os = "macos")]
+const BOLD_CANDIDATES: &[(&str, &str)] =
+    &[("STHeiti Medium", "/System/Library/Fonts/STHeiti Medium.ttc")];
 
 /// 粗体字族的名字。`RichText::family(FontFamily::Name(...))` 用它取。
 ///
@@ -193,6 +203,7 @@ mod tests {
     /// 直接问 egui：`dlm-bold` 族的字形宽度应当**严格大于**「只放普通字体」时
     /// 的宽度。做法是拿一份"删掉粗体条目、只留普通字体"的 FontDefinitions 对照。
     #[test]
+    #[cfg(windows)]
     fn a_font_definition_without_the_bold_file_is_detectably_different() {
         if !bold_available() {
             eprintln!("跳过：本机没有可用的粗体字体");

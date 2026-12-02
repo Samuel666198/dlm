@@ -137,7 +137,8 @@ fn desktop_row(input: &ComponentInput<'_>) -> ComponentRow {
         version: format!("{} {}", input.app_name, input.release),
         state: ComponentState::Ok,
         hint: format!(
-            "内核 dlm.exe {}；内核与桌面端同一个安装包，随它一起升级",
+            "内核 {} {}，随桌面端一起打包",
+            if cfg!(windows) { "dlm.exe" } else { "dlm" },
             if input.core_current.trim().is_empty() {
                 "—"
             } else {

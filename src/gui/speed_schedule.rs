@@ -127,7 +127,21 @@ pub fn local_minute_of_day() -> u16 {
     (t.hour % 24) * 60 + (t.minute % 60)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn local_minute_of_day() -> u16 {
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // localtime_r writes the entire struct on success and uses the user's time zone.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
+            return 0;
+        }
+        let local = local.assume_init();
+        local.tm_hour as u16 * 60 + local.tm_min as u16
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn local_minute_of_day() -> u16 {
     0
 }

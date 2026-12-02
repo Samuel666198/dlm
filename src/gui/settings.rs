@@ -172,7 +172,12 @@ pub fn parse_out_dir_input(raw: &str) -> Result<Option<PathBuf>, String> {
     }
     let path = PathBuf::from(trimmed);
     if !path.is_absolute() {
-        return Err("要写绝对路径，例如 D:\\Downloads".to_string());
+        return Err(if cfg!(windows) {
+            "要写绝对路径，例如 D:\\Downloads"
+        } else {
+            "要写绝对路径，例如 /Users/你的用户名/Downloads"
+        }
+        .to_string());
     }
     Ok(Some(path))
 }
@@ -225,10 +230,7 @@ impl Settings {
     /// 实际生效的保存目录：`out_dir` 没设就用 `Downloads`。
     pub fn effective_out_dir(&self) -> PathBuf {
         self.out_dir.clone().unwrap_or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Downloads")
+            crate::platform::downloads_dir().unwrap_or_else(|| PathBuf::from("./Downloads"))
         })
     }
 
