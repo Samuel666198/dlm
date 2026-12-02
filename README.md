@@ -5,7 +5,7 @@
 把大文件切成多段并行下载，支持断点续传、限速、配额、完成后动作；
 浏览器里右键或点悬浮球就能把下载交给它，桌面窗口统一看进度。
 
-**当前发布版：0.7.9** ——
+**当前发布版：0.7.10** ——
 [下载](https://github.com/Samuel666198/dlm/releases/latest) ·
 [更新清单](https://raw.githubusercontent.com/Samuel666198/dlm/main/latest.json)
 （内核 `0.1.0` / 扩展 `0.2.21`）
@@ -17,7 +17,7 @@ target/release/dlm.exe --url https://example.com/big.iso --out-dir D:/dl
 
 ## macOS 试用版
 
-[下载 0.7.9（Apple 芯片 DMG）](https://github.com/Samuel666198/dlm/releases/download/v0.7.9/dlm-0.7.9-macos-arm64.dmg)
+[下载 0.7.10（Apple 芯片 DMG）](https://github.com/Samuel666198/dlm/releases/download/v0.7.10/dlm-0.7.10-macos-arm64.dmg)
 
 macOS 版本使用 DMG 安装和更新。打开 DMG，把 `DLM.app` 拖到窗口里的「应用程序」，再从应用程序文件夹启动。更新前先退出 DLM，用新版 DMG 里的 `DLM.app` 替换旧版。队列和设置保存在 `~/Library/Application Support/dlm`，下载文件默认保存在 `~/Downloads`，覆盖应用时会保留这些数据。
 
